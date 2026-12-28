@@ -1,0 +1,11 @@
+[package]
+name = "komikku-core"
+version = "1.0.0"
+edition = "2021"
+description = "Shared Rust engine foundation for Komikku: lazily-initialized Tokio runtime, typed errors, logcat logging and cooperative cancellation for long-running jobs."
+license = "Apache-2.0"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+thiserror = "2"
+log = "0.4"

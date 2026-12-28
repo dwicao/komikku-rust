@@ -1,0 +1,19 @@
+# KMK -->
+# Komikku Rust workspace. Crates here are the non-UI engine of the app,
+# built by GitHub CI into per-ABI .so files under app/src/main/jniLibs/.
+# Layout (crate names keep the Android-facing module names):
+#   crates/komikku-core       shared runtime, errors, logging, cancellation
+#   crates/komikku-downloader bulk download engine (JNI entry point)
+# Future crates (archive/image/network/domain/backup) join as members.
+# <-- KMK
+[workspace]
+resolver = "2"
+members = ["crates/komikku-core", "crates/komikku-downloader"]
+
+# Shared release tuning for every crate. Full LTO is reserved for the
+# release workflow; thin LTO keeps intermediate CI builds affordable.
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = "thin"
+strip = true

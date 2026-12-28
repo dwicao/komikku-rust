@@ -52,9 +52,10 @@ build_target() {
     "CC_${env_target}=$TOOLCHAIN/bin/$clang" \
     "AR_${env_target}=$TOOLCHAIN/bin/llvm-ar" \
     cargo build --release --target "$target" \
-      --manifest-path rust/komikku-downloader/Cargo.toml
+      --manifest-path rust/crates/komikku-downloader/Cargo.toml
   mkdir -p "app/src/main/jniLibs/$abi"
-  cp "rust/komikku-downloader/target/$target/release/libkomikku_downloader.so" \
+  # Workspace builds put artifacts in the workspace target dir (rust/target).
+  cp "rust/target/$target/release/libkomikku_downloader.so" \
     "app/src/main/jniLibs/$abi/libkomikku_downloader.so"
 }
 
