@@ -15,7 +15,11 @@ CREATE TABLE eh_favorites_alternatives (
     UNIQUE (gid, token, otherGid, otherToken)
 );
 
-CREATE INDEX eh_favorites_alternatives_gid_token_index ON eh_favorites_alternatives(gid, token);
+-- KMK -->
+-- eh_favorites_alternatives_gid_token_index dropped (Batch 2):
+-- left-prefix-covered by the UNIQUE(gid, token, otherGid, otherToken)
+-- constraint. See migrations/51.sqm.
+-- KMK <--
 CREATE INDEX eh_favorites_alternatives_other_gid_token_index ON eh_favorites_alternatives(otherGid, otherToken);
 
 selectAll:

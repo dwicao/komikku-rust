@@ -42,14 +42,28 @@
 # KMK <--
 
 # Final classes and top-level functions extensions only call into
--keep,allowoptimization class eu.kanade.tachiyomi.AppInfo { public protected *; }
--keep,allowoptimization class eu.kanade.tachiyomi.network.HttpException { public protected *; }
--keep,allowoptimization class eu.kanade.tachiyomi.network.JavaScriptEngine { public protected *; }
--keep,allowoptimization class eu.kanade.tachiyomi.network.NetworkHelper { public protected *; }
--keep,allowoptimization class eu.kanade.tachiyomi.network.OkHttpExtensionsKt { public protected *; }
--keep,allowoptimization class eu.kanade.tachiyomi.network.RequestsKt { public protected *; }
--keep,allowoptimization class eu.kanade.tachiyomi.network.interceptor.RateLimitInterceptorKt { public protected *; }
--keep,allowoptimization class eu.kanade.tachiyomi.network.interceptor.SpecificHostRateLimitInterceptorKt { public protected *; }
--keep,allowoptimization class eu.kanade.tachiyomi.util.JsoupExtensionsKt { public protected *; }
+-keep class eu.kanade.tachiyomi.AppInfo { public protected *; }
+-keep class eu.kanade.tachiyomi.network.HttpException { public protected *; }
+-keep class eu.kanade.tachiyomi.network.JavaScriptEngine { public protected *; }
+-keep class eu.kanade.tachiyomi.network.NetworkHelper { public protected *; }
+-keep class eu.kanade.tachiyomi.network.OkHttpExtensionsKt { public protected *; }
+-keep class eu.kanade.tachiyomi.network.RequestsKt { public protected *; }
+-keep class eu.kanade.tachiyomi.network.interceptor.RateLimitInterceptorKt { public protected *; }
+-keep class eu.kanade.tachiyomi.network.interceptor.SpecificHostRateLimitInterceptorKt { public protected *; }
+-keep class eu.kanade.tachiyomi.util.JsoupExtensionsKt { public protected *; }
+# KMK -->
+# Batch 2 (verified against source): file-level helpers and nested
+# types extensions bind against that were missing above.
+# ConfigurableSourceKt: top-level preference helpers in ConfigurableSource.kt
+# RxExtensionKt: RxJava adapters in RxExtension.kt
+# SMangaKt: top-level SManga.copy() helper in SManga.kt
+# ProgressListener: Page implements it; extensions raise progress through it
+# Page$State$*: sealed status types nested in Page
+-keep class eu.kanade.tachiyomi.source.ConfigurableSourceKt { public protected *; }
+-keep class eu.kanade.tachiyomi.util.RxExtensionKt { public protected *; }
+-keep class eu.kanade.tachiyomi.source.model.SMangaKt { public protected *; }
+-keep class eu.kanade.tachiyomi.network.ProgressListener { public protected *; }
+-keep class eu.kanade.tachiyomi.source.model.Page$State$* { public protected *; }
+# KMK <--
 
 -keep class exh.metadata.** { public protected *; }

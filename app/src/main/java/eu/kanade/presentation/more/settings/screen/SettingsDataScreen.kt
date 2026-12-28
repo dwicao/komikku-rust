@@ -80,6 +80,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import logcat.LogPriority
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.storage.displayablePath
@@ -345,12 +346,24 @@ object SettingsDataScreen : SearchableSettings {
 
         val chapterCache = remember { Injekt.get<ChapterCache>() }
         var cacheReadableSizeSema by remember { mutableIntStateOf(0) }
-        val cacheReadableSize = remember(cacheReadableSizeSema) { chapterCache.readableSize }
+        // KMK -->
+        // Was remember { chapterCache.readableSize }: a recursive
+        // directory walk on the Main thread during composition.
+        // KMK <--
+        var cacheReadableSize by remember { mutableStateOf("") }
+        LaunchedEffect(cacheReadableSizeSema) {
+            cacheReadableSize = withContext(Dispatchers.IO) { chapterCache.readableSize }
+        }
 
         // SY -->
         val pagePreviewCache = remember { Injekt.get<PagePreviewCache>() }
         var pagePreviewReadableSizeSema by remember { mutableIntStateOf(0) }
-        val pagePreviewReadableSize = remember(pagePreviewReadableSizeSema) { pagePreviewCache.readableSize }
+        // KMK -->
+        var pagePreviewReadableSize by remember { mutableStateOf("") }
+        LaunchedEffect(pagePreviewReadableSizeSema) {
+            pagePreviewReadableSize = withContext(Dispatchers.IO) { pagePreviewCache.readableSize }
+        }
+        // KMK <--
         // SY <--
 
         return Preference.PreferenceGroup(

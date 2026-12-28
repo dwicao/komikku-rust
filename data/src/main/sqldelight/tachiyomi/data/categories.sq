@@ -55,6 +55,21 @@ JOIN mangas_categories MC
 ON C._id = MC.category_id
 WHERE MC.manga_id = :mangaId;
 
+-- KMK -->
+getCategoriesByMangaIds:
+SELECT
+C._id AS id,
+C.name,
+C.sort AS `order`,
+C.flags,
+C.hidden,
+MC.manga_id AS mangaId
+FROM categories C
+JOIN mangas_categories MC
+ON C._id = MC.category_id
+WHERE MC.manga_id IN ?;
+-- KMK <--
+
 insert:
 INSERT INTO categories(name, sort, flags, manga_order, hidden)
 VALUES (:name, :order, :flags, "", :hidden);

@@ -1251,6 +1251,21 @@ class LibraryScreenModel(
                 .fastMapNotNull { sourceManager.get(it.libraryManga.manga.source) }
                 .associateBy { it.id }
             // KMK -->
+            // Bulk-prefetch search tags/titles for metadata-source items
+            // once per filter run (was 2 queries per such item inside
+            // the flow filters below, on every keystroke).
+            // KMK <--
+            val metaMangaIds = unfiltered
+                .filter { item ->
+                    val mangaId = item.libraryManga.manga.id
+                    isMetadataSource(item.libraryManga.manga.source) &&
+                        mangaWithMetaIds.binarySearch(mangaId) >= 0
+                }
+                .map { it.libraryManga.manga.id }
+                .distinct()
+            val metaSearchTags = getSearchTags.await(metaMangaIds)
+            val metaSearchTitles = getSearchTitles.await(metaMangaIds)
+            // KMK -->
             // Rust library-index fast path (Phase 9): plain-text queries only.
             // Any field operator, namespace component, or ACTIVE tracker
             // filter keeps the Kotlin engine below. Simple `-word`
@@ -1284,8 +1299,10 @@ class LibraryScreenModel(
                         .asFlow().cancellable().filter { item ->
                             val mangaId = item.libraryManga.manga.id
                             val sourceId = item.libraryManga.manga.source
-                            val tags = getSearchTags.await(mangaId)
-                            val titles = getSearchTitles.await(mangaId)
+                            // KMK -->
+                            val tags = metaSearchTags[mangaId].orEmpty()
+                            val titles = metaSearchTitles[mangaId].orEmpty()
+                            // KMK <--
                             filterManga(
                                 queries = parsedQuery,
                                 libraryManga = item.libraryManga,
@@ -1322,8 +1339,10 @@ class LibraryScreenModel(
                     }
                 }
                 if (isMetadataSource(sourceId) && mangaWithMetaIds.binarySearch(mangaId) >= 0) {
-                    val tags = getSearchTags.await(mangaId)
-                    val titles = getSearchTitles.await(mangaId)
+                    // KMK -->
+                    val tags = metaSearchTags[mangaId].orEmpty()
+                    val titles = metaSearchTitles[mangaId].orEmpty()
+                    // KMK <--
                     filterManga(
                         queries = parsedQuery,
                         libraryManga = item.libraryManga,

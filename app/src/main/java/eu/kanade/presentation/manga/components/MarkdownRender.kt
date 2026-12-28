@@ -185,14 +185,21 @@ private class SingleListItemNode(list: ASTNode, item: ASTNode) : ASTNode {
 @Composable
 @ReadOnlyComposable
 private fun getMarkdownColors(): MarkdownColors {
-    val codeBackground = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f)
-    return DefaultMarkdownColors(
-        text = MaterialTheme.colorScheme.onSurface,
-        codeBackground = codeBackground,
-        inlineCodeBackground = codeBackground,
-        dividerColor = MaterialTheme.colorScheme.outlineVariant,
-        tableBackground = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f),
-    )
+    // KMK -->
+    // Remembered per color scheme: this ran (allocating a fresh
+    // MarkdownColors) on every composition of every markdown block.
+    // KMK <--
+    val colorScheme = MaterialTheme.colorScheme
+    return remember(colorScheme) {
+        val codeBackground = colorScheme.onSurface.copy(alpha = 0.1f)
+        DefaultMarkdownColors(
+            text = colorScheme.onSurface,
+            codeBackground = codeBackground,
+            inlineCodeBackground = codeBackground,
+            dividerColor = colorScheme.outlineVariant,
+            tableBackground = colorScheme.onSurface.copy(alpha = 0.05f),
+        )
+    }
 }
 
 @Composable
@@ -205,25 +212,33 @@ fun getMarkdownLinkStyle() = MaterialTheme.typography.bodyMedium.copy(
 @Composable
 @ReadOnlyComposable
 private fun getMarkdownTypography(): MarkdownTypography {
+    // KMK -->
+    // Remembered per typography (was rebuilt on every composition of
+    // every markdown block). Theme values are read outside remember
+    // (its calculation disallows composable calls) and passed in.
+    // KMK <--
+    val typography = MaterialTheme.typography
     val link = getMarkdownLinkStyle()
-    return DefaultMarkdownTypography(
-        h1 = MaterialTheme.typography.headlineMedium,
-        h2 = MaterialTheme.typography.headlineSmall,
-        h3 = MaterialTheme.typography.titleLarge,
-        h4 = MaterialTheme.typography.titleMedium,
-        h5 = MaterialTheme.typography.titleSmall,
-        h6 = MaterialTheme.typography.bodyLarge,
-        text = MaterialTheme.typography.bodyMedium,
-        code = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-        inlineCode = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-        quote = MaterialTheme.typography.bodyMedium.plus(SpanStyle(fontStyle = FontStyle.Italic)),
-        paragraph = MaterialTheme.typography.bodyMedium,
-        ordered = MaterialTheme.typography.bodyMedium,
-        bullet = MaterialTheme.typography.bodyMedium,
-        list = MaterialTheme.typography.bodyMedium,
-        textLink = TextLinkStyles(style = link.toSpanStyle()),
-        table = MaterialTheme.typography.bodyMedium,
-    )
+    return remember(typography, link) {
+        DefaultMarkdownTypography(
+            h1 = typography.headlineMedium,
+            h2 = typography.headlineSmall,
+            h3 = typography.titleLarge,
+            h4 = typography.titleMedium,
+            h5 = typography.titleSmall,
+            h6 = typography.bodyLarge,
+            text = typography.bodyMedium,
+            code = typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+            inlineCode = typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+            quote = typography.bodyMedium.plus(SpanStyle(fontStyle = FontStyle.Italic)),
+            paragraph = typography.bodyMedium,
+            ordered = typography.bodyMedium,
+            bullet = typography.bodyMedium,
+            list = typography.bodyMedium,
+            textLink = TextLinkStyles(style = link.toSpanStyle()),
+            table = typography.bodyMedium,
+        )
+    }
 }
 
 private val markdownPadding = object : MarkdownPadding {
@@ -317,24 +332,33 @@ private val markdownComponents = markdownComponents(
 
 @Composable
 @ReadOnlyComposable
-private fun getMarkdownInlineContent() = DefaultMarkdownInlineContent(
-    inlineContent = mapOf(
-        MARKDOWN_INLINE_IMAGE_TAG to InlineTextContent(
-            placeholder = Placeholder(
-                width = MaterialTheme.typography.bodyMedium.fontSize * 1.25,
-                height = MaterialTheme.typography.bodyMedium.fontSize * 1.25,
-                placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
+private fun getMarkdownInlineContent(): DefaultMarkdownInlineContent {
+    // KMK -->
+    // Remembered per font size (only the placeholder depends on it;
+    // the icon tint still reads the theme at child composition).
+    // KMK <--
+    val fontSize = MaterialTheme.typography.bodyMedium.fontSize
+    return remember(fontSize) {
+        DefaultMarkdownInlineContent(
+            inlineContent = mapOf(
+                MARKDOWN_INLINE_IMAGE_TAG to InlineTextContent(
+                    placeholder = Placeholder(
+                        width = fontSize * 1.25,
+                        height = fontSize * 1.25,
+                        placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
+                    ),
+                    children = {
+                        Icon(
+                            imageVector = Icons.Outlined.Image,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    },
+                ),
             ),
-            children = {
-                Icon(
-                    imageVector = Icons.Outlined.Image,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-            },
-        ),
-    ),
-)
+        )
+    }
+}
 
 private object SimpleMarkdownFlavourDescriptor : CommonMarkFlavourDescriptor() {
     override val markerProcessorFactory: MarkerProcessorFactory = SimpleMarkdownProcessFactory

@@ -10,4 +10,11 @@ class GetSearchTitles(
     suspend fun await(mangaId: Long): List<SearchTitle> {
         return mangaMetadataRepository.getTitlesById(mangaId)
     }
+
+    // KMK -->
+    suspend fun await(mangaIds: List<Long>): Map<Long, List<SearchTitle>> {
+        if (mangaIds.isEmpty()) return emptyMap()
+        return mangaMetadataRepository.getTitlesByMangaIds(mangaIds).groupBy { it.mangaId }
+    }
+    // KMK <--
 }

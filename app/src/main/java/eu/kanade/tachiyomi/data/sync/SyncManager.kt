@@ -304,18 +304,16 @@ class SyncManager(
         return handler.awaitList { mangasQueries.getMangasWithFavoriteTimestamp(::mapManga) }
     }
 
-    private suspend fun isMangaDifferent(localManga: Manga, remoteManga: BackupManga): Boolean {
-        val localChapters = handler.await {
-            chaptersQueries.getChaptersByMangaId(
-                localManga.id,
-                0,
-                // KMK -->
-                Manga.CHAPTER_SHOW_NOT_BOOKMARKED,
-                Manga.CHAPTER_SHOW_BOOKMARKED,
-                // KMK <--
-            ).executeAsList()
-        }
-        val localCategories = getCategories.await(localManga.id).map { it.order }
+    // KMK -->
+    // Prefetched per manga (bulk, chunked) by filterFavoritesAndNonFavorites
+    // so syncing a large backup costs O(1) queries instead of 2 per manga.
+    // KMK <--
+    private fun isMangaDifferent(
+        localManga: Manga,
+        remoteManga: BackupManga,
+        localChapters: List<Chapters>,
+        localCategories: List<Long>,
+    ): Boolean {
 
         if (areChaptersDifferent(localChapters, remoteManga.chapters)) {
             return true
@@ -377,6 +375,23 @@ class SyncManager(
                 Pair(it.source, it.url)
             }
 
+            // KMK -->
+            // Bulk-prefetch chapters + category orders for every local
+            // manga that has a remote counterpart (was 2 queries per
+            // remote manga inside isMangaDifferent).
+            // KMK <--
+            val matchedLocalIds = backup.backupManga
+                .mapNotNull { localMangaMap[Pair(it.source, it.url)] }
+                .map { it.id }
+                .distinct()
+            val chaptersByMangaId = matchedLocalIds.chunked(900)
+                .flatMap { chunk ->
+                    handler.awaitList { chaptersQueries.getChaptersByMangaIds(chunk) }
+                }
+                .groupBy { it.manga_id }
+            val categoryOrdersByMangaId = getCategories.await(matchedLocalIds)
+                .mapValues { (_, categories) -> categories.map { it.order } }
+
             logcat(LogPriority.DEBUG, logTag) { "Starting to filter favorites and non-favorites from backup data." }
 
             backup.backupManga.forEach { remoteManga ->
@@ -385,7 +400,15 @@ class SyncManager(
                 when {
                     // Checks if the manga is in favorites and needs updating or adding
                     remoteManga.favorite -> {
-                        if (localManga == null || isMangaDifferent(localManga, remoteManga)) {
+                        if (localManga == null || isMangaDifferent(
+                                localManga,
+                                remoteManga,
+                                // KMK -->
+                                chaptersByMangaId[localManga.id].orEmpty(),
+                                categoryOrdersByMangaId[localManga.id].orEmpty(),
+                                // KMK <--
+                            )
+                        ) {
                             logcat(LogPriority.DEBUG, logTag) { "Adding to favorites: ${remoteManga.title}" }
                             favorites.add(remoteManga)
                         } else {

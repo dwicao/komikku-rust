@@ -31,7 +31,18 @@ object UpdateStrategyColumnAdapter : ColumnAdapter<UpdateStrategy, Long> {
 }
 
 object MemoColumnAdapter : ColumnAdapter<JsonObject, ByteArray> {
+    // KMK -->
+    // Most chapters carry the default "{}" memo: skip the JSON parser
+    // (and its string allocation) for the overwhelmingly common case.
+    // KMK <--
+    private val emptyMemo = byteArrayOf(0x7B, 0x7D) // "{}"
+
     override fun decode(databaseValue: ByteArray): JsonObject {
+        // KMK -->
+        if (databaseValue.isEmpty() || databaseValue.contentEquals(emptyMemo)) {
+            return JsonObject(emptyMap())
+        }
+        // KMK <--
         return Json.decodeFromString<JsonObject>(databaseValue.decodeToString())
     }
 

@@ -1031,6 +1031,53 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nat
     jni_string_result(&mut env, output)
 }
 
+#[cfg(unix)]
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeValidateBackupFd(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    fd: i32,
+) -> jstring {
+    let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let scoped = komikku_core::CancellationToken::new();
+        match komikku_backup::validate_backup_fd(fd, &scoped) {
+            Ok(report) => serde_json::json!({
+                "ok": true,
+                "valid": report.valid,
+                "gzip_ok": report.gzip_ok,
+                "decompressed_bytes": report.decompressed_bytes,
+                "protobuf_fields": report.protobuf_fields,
+                "error": report.error,
+            })
+            .to_string(),
+            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+        }
+    }))
+    .unwrap_or_else(|_| JNI_PANIC_JSON.to_string());
+    jni_string_result(&mut env, output)
+}
+
+/// Total size of a directory tree in bytes (-1 when Rust is unavailable
+/// is handled Kotlin-side; a missing/unreadable path reports 0 here and
+/// the Kotlin fallback treats 0-with-error the same as the recursive
+/// walk would, so callers only fast-path positive results when the
+/// directory exists).
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeDirSize(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    path: JString<'_>,
+) -> i64 {
+    let path = jni_string_arg(&mut env, &path);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if path.is_empty() {
+            return -1i64;
+        }
+        komikku_archive::dir_total_size(Path::new(&path)) as i64
+    }));
+    result.unwrap_or(-1)
+}
+
 #[no_mangle]
 pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeDiffChapterUrls(
     mut env: JNIEnv<'_>,

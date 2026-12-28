@@ -22,12 +22,22 @@ CREATE TABLE chapters(
     ON DELETE CASCADE
 );
 
-CREATE INDEX chapters_manga_id_index ON chapters(manga_id);
+-- KMK -->
+-- chapters_manga_id_index dropped (Batch 2): left-prefix-covered by
+-- idx_chapters_manga_source_order below. See migrations/51.sqm.
+-- KMK <--
 CREATE INDEX chapters_unread_by_manga_index ON chapters(manga_id, read) WHERE read = 0;
 CREATE INDEX idx_chapters_url ON chapters(url);
 -- KMK: chapter listings filter by manga_id and order by source_order; the
 -- composite index serves both without a sort step on large libraries.
 CREATE INDEX idx_chapters_manga_source_order ON chapters(manga_id, source_order);
+-- KMK -->
+CREATE INDEX idx_chapters_manga_url ON chapters(manga_id, url);
+CREATE INDEX idx_chapters_date_fetch ON chapters(date_fetch);
+CREATE INDEX idx_chapters_date_upload ON chapters(date_upload);
+CREATE INDEX idx_chapters_read_progress ON chapters(manga_id) WHERE read = 1 OR last_page_read != 0;
+CREATE INDEX idx_chapters_is_syncing ON chapters(is_syncing) WHERE is_syncing = 1;
+-- KMK <--
 
 CREATE TRIGGER update_last_modified_at_chapters
 AFTER UPDATE ON chapters
@@ -58,6 +68,18 @@ getChapterById:
 SELECT *
 FROM chapters
 WHERE _id = :id;
+
+-- KMK -->
+getChaptersByIds:
+SELECT *
+FROM chapters
+WHERE _id IN ?;
+
+getChaptersByMangaIds:
+SELECT *
+FROM chapters
+WHERE manga_id IN ?;
+-- KMK <--
 
 getChaptersByMangaId:
 SELECT C.*

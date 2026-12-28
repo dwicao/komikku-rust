@@ -139,7 +139,13 @@ internal fun LazyListScope.updatesUiItems(
                 val updatesItem = item.item
                 // KMK -->
                 val isLeader = item is UpdatesUiModel.Leader
-                val isExpanded = expandedState.contains(updatesItem.update.groupByDateAndManga())
+                // KMK -->
+                // groupByDateAndManga() formatted a date string per
+                // recomposition; remember it per update instance.
+                // KMK <--
+                val groupKey = remember(updatesItem.update) { updatesItem.update.groupByDateAndManga() }
+                val isExpanded = expandedState.contains(groupKey)
+                // KMK <--
 
                 AnimatedVisibility(
                     visible = isLeader || isExpanded,
@@ -248,6 +254,12 @@ private fun UpdatesUiItem(
 ) {
     val haptic = LocalHapticFeedback.current
     val textAlpha = if (update.read) DISABLED_ALPHA else 1f
+
+    // KMK -->
+    // Remembered group key for the collapse toggle below (was
+    // reformatted on every recomposition of the row).
+    // KMK <--
+    val groupKey = remember(update) { update.groupByDateAndManga() }
 
     // KMK -->
     val swipeBackground = MaterialTheme.colorScheme.primaryContainer
@@ -423,7 +435,9 @@ private fun UpdatesUiItem(
             if (isLeader && isExpandable) {
                 CollapseButton(
                     expanded = expanded,
-                    collapseToggle = { collapseToggle(update.groupByDateAndManga()) },
+                    // KMK -->
+                    collapseToggle = { collapseToggle(groupKey) },
+                    // KMK <--
                 )
             }
             // KMK <--

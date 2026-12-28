@@ -35,6 +35,28 @@ class BackupFileValidator(
                 }
             }
         }
+        // KMK -->
+        // SAF content:// backups (the common restore path) get the same
+        // streaming pre-check over a detached fd: detachFd transfers
+        // ownership to Rust, which closes the fd after reading, so the
+        // ParcelFileDescriptor is deliberately not closed here. Any
+        // failure falls through to the authoritative Kotlin decode.
+        // KMK <--
+        if (uri.scheme == "content" && RustDownloader.isAvailable) {
+            try {
+                val pfd = context.contentResolver.openFileDescriptor(uri, "r")
+                if (pfd != null) {
+                    val report = RustDownloader.validateBackupFd(pfd.detachFd())
+                    if (report != null && report.optBoolean("ok", false) && !report.optBoolean("gzip_ok", true)) {
+                        throw IllegalStateException("Invalid backup file: corrupt gzip stream")
+                    }
+                }
+            } catch (e: IllegalStateException) {
+                throw e
+            } catch (e: Throwable) {
+                // Fall through to BackupDecoder below.
+            }
+        }
         // KMK <--
 
         val backup = try {

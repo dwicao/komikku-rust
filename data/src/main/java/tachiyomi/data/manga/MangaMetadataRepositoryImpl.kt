@@ -35,6 +35,26 @@ class MangaMetadataRepositoryImpl(
         return handler.awaitList { search_titlesQueries.selectByMangaId(id, ::searchTitleMapper) }
     }
 
+    // KMK -->
+    // Bulk variants chunked to stay under SQLite's bind-parameter
+    // limit (999 in older builds); callers group by SearchTag.mangaId.
+    // KMK <--
+    override suspend fun getTagsByMangaIds(ids: List<Long>): List<SearchTag> {
+        if (ids.isEmpty()) return emptyList()
+        return ids.chunked(900).flatMap { chunk ->
+            handler.awaitList { search_tagsQueries.selectByMangaIds(chunk, ::searchTagMapper) }
+        }
+    }
+
+    // KMK -->
+    override suspend fun getTitlesByMangaIds(ids: List<Long>): List<SearchTitle> {
+        if (ids.isEmpty()) return emptyList()
+        return ids.chunked(900).flatMap { chunk ->
+            handler.awaitList { search_titlesQueries.selectByMangaIds(chunk, ::searchTitleMapper) }
+        }
+    }
+    // KMK <--
+
     override fun subscribeTitlesById(id: Long): Flow<List<SearchTitle>> {
         return handler.subscribeToList { search_titlesQueries.selectByMangaId(id, ::searchTitleMapper) }
     }
@@ -87,9 +107,14 @@ class MangaMetadataRepositoryImpl(
         )
     }
 
+    // KMK -->
+    // Param order follows SELECT * column order (_id, manga_id, ...):
+    // previously mangaId/id were swapped, so SearchTitle.mangaId held
+    // the row _id and vice versa.
+    // KMK <--
     private fun searchTitleMapper(
-        mangaId: Long,
         id: Long?,
+        mangaId: Long,
         title: String,
         type: Long,
     ): SearchTitle {
@@ -101,9 +126,12 @@ class MangaMetadataRepositoryImpl(
         )
     }
 
+    // KMK -->
+    // Same _id/manga_id swap fix as searchTitleMapper (see above).
+    // KMK <--
     private fun searchTagMapper(
-        mangaId: Long,
         id: Long?,
+        mangaId: Long,
         namespace: String?,
         name: String,
         type: Long,

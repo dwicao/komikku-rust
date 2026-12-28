@@ -29,6 +29,20 @@ class CategoryRepositoryImpl(
         }
     }
 
+    // KMK -->
+    override suspend fun getCategoriesByMangaIds(mangaIds: List<Long>): Map<Long, List<Category>> {
+        if (mangaIds.isEmpty()) return emptyMap()
+        val pairs = mangaIds.chunked(900).flatMap { chunk ->
+            handler.awaitList {
+                categoriesQueries.getCategoriesByMangaIds(chunk) { id, name, order, flags, hidden, mangaId ->
+                    mangaId to Category(id, name, order, flags, hidden)
+                }
+            }
+        }
+        return pairs.groupBy({ it.first }, { it.second })
+    }
+    // KMK <--
+
     override fun getCategoriesByMangaIdAsFlow(mangaId: Long): Flow<List<Category>> {
         return handler.subscribeToList {
             categoriesQueries.getCategoriesByMangaId(mangaId, CategoryMapper::mapCategory)

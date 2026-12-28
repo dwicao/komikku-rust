@@ -189,4 +189,52 @@ Checklist:
 
 For profiling: `adb shell dumpsys gfxinfo <pkg>`, Perfetto traces for
 reader scroll, and the CI-printed `.so`/APK sizes per release.
+
+## Batch 2 notes (SQLDelight, R8, updater)
+
+- **Migration 51** (`data/.../migrations/51.sqm`): composite/partial
+  indexes for merged children, `mangas(source, url)`, chapters by
+  `(manga_id, url)` / `date_fetch` / `date_upload`, partial read-progress
+  and `is_syncing` indexes, covering `mangas_categories(manga_id,
+  category_id)`; drops `chapters_manga_id_index`,
+  `history_history_chapter_id_index`, and
+  `eh_favorites_alternatives_gid_token_index` (all covered elsewhere).
+  Always keep a `.tachibk` backup before installing a migration build.
+- **Views:** `libraryView`/`updatesView` use `UNION ALL` (branches are
+  disjoint on `source =/< > 6969`); `updatesView` branch 2 no longer
+  drops secondary merged children's chapters; `getLatestHistory` no
+  longer aggregates the whole chapters table.
+- **Updater:** release CI derives `APP_VERSION_NAME` from the
+  `rust-v*` tag so installed builds report their real version
+  (e.g. `1.14.3.6`); the fork channel jumps straight to the newest
+  release. The release workflow fails if the APK badging versionName
+  does not match the tag.
+- **R8:** extension-facing keeps in `source-api/consumer-proguard.pro`
+  and the app dependency block are plain `-keep` now (no
+  `allowoptimization` under full mode); `-dontobfuscate` unchanged.
+
+## On-Device Baseline Profile Regeneration (Samsung DeX)
+
+CI has no device, so `app/src/main/baseline-prof.txt` is only ever
+regenerated on hardware:
+
+1. Build and download the benchmark APKs (app + macrobenchmark test,
+   both signed with the pinned AOSP test key):
+   `gh workflow run build_benchmark.yml --ref master`, then
+   `gh run download <run-id> -D benchmark-apks`.
+2. Install both APKs (uninstall any existing `.benchmark` variants
+   first — signatures must match), then grant the macrobenchmark
+   permission: `adb shell pm grant tachiyomi.macrobenchmark.test android.permission.WRITE_SECURE_SETTINGS`
+   (confirm the installed test package id first:
+   `adb shell pm list packages | grep macrobenchmark`).
+3. Generate with the device attached over adb (DeX wireless adb
+   works; keep the screen on and the device plugged in):
+   `./gradlew :macrobenchmark:connectedBenchmarkAndroidTest -Pandroid.testInstrumentationRunnerArguments.androidx.benchmark.enabledRules=BaselineProfile`
+   Walk through startup, Library scroll, and Reader scroll while it
+   records. The macrobenchmark module already sets
+   `enabledRules=BaselineProfile`; the flag above is belt-and-suspenders.
+4. Review the generated diff and commit
+   `app/src/main/baseline-prof.txt` manually. Never edit it by hand
+   and never generate it in CI.
+
 <!-- KMK -->

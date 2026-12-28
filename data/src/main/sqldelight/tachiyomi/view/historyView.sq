@@ -31,6 +31,12 @@ JOIN (
     SELECT chapters.manga_id,chapters._id AS chapter_id, MAX(history.last_read) AS last_read
     FROM chapters JOIN history
     ON chapters._id = history.chapter_id
+    -- KMK -->
+    -- last_read = 0 rows can never be a manga's max-read chapter for
+    -- the history queries (they filter readAt > 0); restricting here
+    -- lets SQLite use idx_history_last_read and skips zero rows.
+    -- KMK <--
+    WHERE history.last_read > 0
     GROUP BY chapters.manga_id
 ) AS max_last_read
 ON chapters.manga_id = max_last_read.manga_id
@@ -96,6 +102,14 @@ AND lower(historyView.title) LIKE ('%' || :query || '%')
 ORDER BY readAt DESC;
 
 getLatestHistory:
+-- KMK -->
+-- Was SELECT ... FROM historyView ORDER BY readAt DESC LIMIT 1, which
+-- forced the view's whole-table chapters aggregation (subquery C) and
+-- max_last_read join just to return one row. This computes the same
+-- columns directly: latest history row first (LIMIT 1), then the four
+-- counts for that manga only via scalar subqueries. Column names,
+-- order and types match the previous view-based query exactly.
+-- KMK <--
 SELECT
 id,
 mangaId,
@@ -122,7 +136,85 @@ END AS readCount,
 -- KMK <--
 readAt,
 readDuration
-FROM historyView
-WHERE historyView.readAt > 0
+FROM (
+    SELECT
+        latest.id,
+        latest.mangaId,
+        latest.chapterId,
+        latest.title,
+        latest.thumbnailUrl,
+        latest.source,
+        latest.favorite,
+        latest.cover_last_modified,
+        latest.chapterNumber,
+        latest.read,
+        latest.lastPageRead,
+        latest.chapterFlags,
+        latest.readAt,
+        latest.readDuration,
+        -- KMK -->
+        coalesce((
+            SELECT count(*)
+            FROM chapters
+            LEFT JOIN excluded_scanlators
+            ON chapters.manga_id = excluded_scanlators.manga_id
+            AND chapters.scanlator = excluded_scanlators.scanlator
+            WHERE chapters.manga_id = latest.mangaId
+            AND excluded_scanlators.scanlator IS NULL
+        ), 0) AS totalCount,
+        coalesce((
+            SELECT sum(read)
+            FROM chapters
+            LEFT JOIN excluded_scanlators
+            ON chapters.manga_id = excluded_scanlators.manga_id
+            AND chapters.scanlator = excluded_scanlators.scanlator
+            WHERE chapters.manga_id = latest.mangaId
+            AND excluded_scanlators.scanlator IS NULL
+        ), 0) AS readCount,
+        coalesce((
+            SELECT sum(bookmark)
+            FROM chapters
+            LEFT JOIN excluded_scanlators
+            ON chapters.manga_id = excluded_scanlators.manga_id
+            AND chapters.scanlator = excluded_scanlators.scanlator
+            WHERE chapters.manga_id = latest.mangaId
+            AND excluded_scanlators.scanlator IS NULL
+        ), 0) AS bookmarkCount,
+        coalesce((
+            SELECT sum(CASE WHEN bookmark = 1 AND read = 1 THEN 1 ELSE 0 END)
+            FROM chapters
+            LEFT JOIN excluded_scanlators
+            ON chapters.manga_id = excluded_scanlators.manga_id
+            AND chapters.scanlator = excluded_scanlators.scanlator
+            WHERE chapters.manga_id = latest.mangaId
+            AND excluded_scanlators.scanlator IS NULL
+        ), 0) AS bookmarkReadCount
+        -- KMK <--
+    FROM (
+        SELECT
+            history._id AS id,
+            mangas._id AS mangaId,
+            chapters._id AS chapterId,
+            mangas.title,
+            mangas.thumbnail_url AS thumbnailUrl,
+            mangas.source,
+            mangas.favorite,
+            mangas.cover_last_modified,
+            chapters.chapter_number AS chapterNumber,
+            mangas.chapter_flags AS chapterFlags,
+            chapters.read AS read,
+            chapters.last_page_read AS lastPageRead,
+            history.last_read AS readAt,
+            history.time_read AS readDuration
+        FROM mangas
+        JOIN chapters
+        ON mangas._id = chapters.manga_id
+        JOIN history
+        ON chapters._id = history.chapter_id
+        WHERE history.last_read > 0
+        ORDER BY history.last_read DESC
+        LIMIT 1
+    ) AS latest
+)
 ORDER BY readAt DESC
 LIMIT 1;

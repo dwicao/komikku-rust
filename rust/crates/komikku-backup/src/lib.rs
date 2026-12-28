@@ -272,7 +272,33 @@ pub struct ValidationReport {
 /// corrupt content is reported in the [ValidationReport] instead.
 pub fn validate_backup(path: &Path, token: &komikku_core::CancellationToken) -> BackupResult<ValidationReport> {
     let file = std::fs::File::open(path)?;
-    let mut decoder = flate2::read::GzDecoder::new(file);
+    validate_from_reader(file, token)
+}
+
+/// FD-backed variant for SAF `content://` backups: Kotlin detaches the
+/// ParcelFileDescriptor fd (ownership transfers to Rust) and passes the
+/// raw fd here. The File built from it owns the fd: reading consumes it
+/// and dropping closes it exactly once. Streaming reads work on
+/// non-seekable pipe-backed fds from cloud document providers too.
+#[cfg(unix)]
+pub fn validate_backup_fd(
+    fd: std::os::unix::io::RawFd,
+    token: &komikku_core::CancellationToken,
+) -> BackupResult<ValidationReport> {
+    use std::os::unix::io::FromRawFd;
+    // SAFETY: caller guarantees exclusive ownership of `fd` (obtained
+    // via ParcelFileDescriptor.detachFd on a descriptor opened solely
+    // for this validation); File takes ownership and closes on drop.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    validate_from_reader(file, token)
+}
+
+/// Shared streaming validator over any reader (file or detached fd).
+pub fn validate_from_reader<R: std::io::Read>(
+    reader: R,
+    token: &komikku_core::CancellationToken,
+) -> BackupResult<ValidationReport> {
+    let mut decoder = flate2::read::GzDecoder::new(reader);
     let mut walker = WireWalker::new();
     let mut report = ValidationReport::default();
     let mut buffer = vec![0u8; BUFFER_SIZE];

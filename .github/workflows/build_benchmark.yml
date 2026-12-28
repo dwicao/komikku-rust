@@ -1,62 +1,32 @@
 name: Benchmark Builder
-# Manually build a benchmark on a tag
+# KMK -->
+# Fork-local benchmark builder (Batch 2 repair): builds the benchmark
+# variant of the app (with the Rust .so) and the macrobenchmark test
+# APK, signs both with the pinned public AOSP test key (same as
+# rust_release.yml), and uploads them as artifacts for on-device
+# baseline-profile capture on Samsung DeX. Manual dispatch only;
+# CI has no device, so baseline-prof.txt is never generated here.
+# See "On-Device Baseline Profile Regeneration" in
+# docs/rust-architecture.md.
+# <-- KMK
 
 on:
-  # Dispatch or Manual triggers
   workflow_dispatch:
-
-#  push:
-#    branches:
-#      - dev-benchmark
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
-  prepare-build:
+  build-benchmark:
+    name: Build benchmark APKs (arm64-v8a, AOSP testkey)
     runs-on: 'ubuntu-24.04'
-    outputs:
-      VERSION_TAG: ${{ steps.get_tag.outputs.VERSION_TAG }}
-      ARTIFACTS_PREFIX: benchmark/app
-      TAG_NAME: benchmark-${{ steps.tag_name.outputs.TAG_NAME }}
+
     steps:
-      - name: Get tag name (${{ github.ref }})
-        id: get_tag
-        run: |
-          version_tag=$(echo ${GITHUB_REF/refs\/tags\//} | sed -r 's/^refs\/(heads|tags)\///' | sed -r 's/[-\/]+/_/g')
-          echo "VERSION_TAG=$version_tag"
-          echo "VERSION_TAG=$version_tag" >> $GITHUB_OUTPUT
-
-      - name: Clone Repository (${{ steps.get_tag.outputs.VERSION_TAG }})
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: Prepare env
-        id: prepare_env
-        run: |
-          commit_count=$(git rev-list --count HEAD)
-          echo "COMMIT_COUNT=$commit_count"
-          echo "COMMIT_COUNT=$commit_count" >> $GITHUB_OUTPUT
-
-      - name: Tag name
-        id: tag_name
-        run: |
-          if [ "${{ steps.get_tag.outputs.VERSION_TAG }}" = "master" ]; then
-            tag_name=${{ steps.get_tag.outputs.VERSION_TAG }}-r${{ steps.prepare_env.outputs.COMMIT_COUNT }}
-            else
-            tag_name=${{ steps.get_tag.outputs.VERSION_TAG }}
-          fi
-
-          echo "TAG_NAME=$tag_name"
-          echo "TAG_NAME=$tag_name" >> $GITHUB_OUTPUT
-
-  build-app:
-    runs-on: 'ubuntu-24.04'
-    needs: prepare-build
-    steps:
-      - name: Clone Repository (${{ needs.prepare-build.outputs.TAG_NAME }})
+      - name: Clone repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -67,41 +37,73 @@ jobs:
           java-version-file: .github/.java-version
           distribution: temurin
 
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Add Android Rust targets
+        run: rustup target add aarch64-linux-android
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+
+      - name: Build Rust downloader (.so for Android ABIs)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: fat
+          CARGO_LOCKED: "1"
+          RUST_ABIS: arm64-v8a
+        run: bash .github/scripts/build-rust-android.sh
+
       - name: Set up gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
 
-      - name: Check code format
-        run: ./gradlew spotlessCheck
+      # KMK -->
+      # App benchmark buildType (initWith release, profileable) plus the
+      # macrobenchmark test APK. -Pkmk-arm64-only keeps the single
+      # arm64-v8a split this fork ships.
+      # KMK <--
+      - name: Build benchmark APKs
+        run: ./gradlew :app:assembleBenchmark :macrobenchmark:assembleBenchmark -Pkmk-arm64-only
 
-      - name: Build app
-        run: ./gradlew assembleBenchmark
-
-      - name: Run unit tests
-        run: ./gradlew testDebugUnitTest
-
-      - name: Sign APK
-        uses: r0adkll/sign-android-release@f30bdd30588842ac76044ecdbd4b6d0e3e813478
-        with:
-          releaseDirectory: app/build/outputs/apk/benchmark
-          signingKeyBase64: ${{ secrets.SIGNING_KEY }}
-          alias: ${{ secrets.ALIAS }}
-          keyStorePassword: ${{ secrets.KEY_STORE_PASSWORD }}
-          keyPassword: ${{ secrets.KEY_PASSWORD }}
-        env:
-          BUILD_TOOLS_VERSION: '35.0.1'
-
-      - name: Get SHA & clean up build artifacts
-        id: get_sha
+      - name: Fetch AOSP test key
         run: |
           set -e
-          mv app/build/outputs/apk/${{ needs.prepare-build.outputs.ARTIFACTS_PREFIX }}-universal-benchmark-signed.apk Komikku-${{ needs.prepare-build.outputs.TAG_NAME }}.apk
-          mv app/build/outputs/apk/${{ needs.prepare-build.outputs.ARTIFACTS_PREFIX }}-arm64-v8a-benchmark-signed.apk Komikku-arm64-v8a-${{ needs.prepare-build.outputs.TAG_NAME }}.apk
-          mv app/build/outputs/apk/${{ needs.prepare-build.outputs.ARTIFACTS_PREFIX }}-armeabi-v7a-benchmark-signed.apk Komikku-armeabi-v7a-${{ needs.prepare-build.outputs.TAG_NAME }}.apk
-          mv app/build/outputs/apk/${{ needs.prepare-build.outputs.ARTIFACTS_PREFIX }}-x86-benchmark-signed.apk Komikku-x86-${{ needs.prepare-build.outputs.TAG_NAME }}.apk
-          mv app/build/outputs/apk/${{ needs.prepare-build.outputs.ARTIFACTS_PREFIX }}-x86_64-benchmark-signed.apk Komikku-x86_64-${{ needs.prepare-build.outputs.TAG_NAME }}.apk
+          mkdir -p "$RUNNER_TEMP/aosp-testkey"
+          cd "$RUNNER_TEMP/aosp-testkey"
+          curl -fsSL "https://raw.githubusercontent.com/aosp-mirror/platform_build/main/target/product/security/testkey.pk8" -o testkey.pk8
+          curl -fsSL "https://raw.githubusercontent.com/aosp-mirror/platform_build/main/target/product/security/testkey.x509.pem" -o testkey.x509.pem
+          test -s testkey.pk8 && test -s testkey.x509.pem
+          # Same pins as rust_release.yml (verified against both
+          # aosp-mirror and googlesource, 2026-12-28).
+          echo "495675d32e89a149d5abe191f4e9c0e218b9068714e9b53a7c91e164a0741a23  testkey.pk8" | sha256sum -c -
+          echo "a4384ba815b9499a5ce349b4e33c1755278873fe2eac150a068823f526e6dbde  testkey.x509.pem" | sha256sum -c -
 
-      - name: Upload artifacts
+      - name: Sign APKs with AOSP test key
+        run: |
+          set -e
+          KEY_DIR="$RUNNER_TEMP/aosp-testkey"
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          mkdir -p dist
+          find app/build/outputs/apk/benchmark macrobenchmark/build/outputs/apk/benchmark -name "*.apk" -type f | while read -r apk; do
+            out="dist/$(basename "$apk" .apk)-testkey.apk"
+            echo "Signing $apk -> $out"
+            "$BUILD_TOOLS/zipalign" -p -f 4 "$apk" "$RUNNER_TEMP/aligned.apk"
+            "$BUILD_TOOLS/apksigner" sign \
+              --key "$KEY_DIR/testkey.pk8" \
+              --cert "$KEY_DIR/testkey.x509.pem" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --out "$out" \
+              "$RUNNER_TEMP/aligned.apk"
+            "$BUILD_TOOLS/apksigner" verify --print-certs "$out" | head -n 5
+          done
+          ls -lh dist
+
+      - name: Upload benchmark APK artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: "**/*.apk"
+          name: Komikku-benchmark-${{ github.sha }}
+          path: dist/*.apk
           retention-days: 30

@@ -43,7 +43,11 @@ LEFT JOIN (
 ) AS MC
 ON MC.manga_id = M._id
 WHERE M.source <> 6969
-UNION
+-- KMK -->
+-- UNION ALL: branches are disjoint (source <> 6969 vs source = 6969),
+-- so UNION's dedup pass only wasted time sorting identical rows away.
+-- KMK <--
+UNION ALL
 SELECT
     M.*,
     coalesce(C.total, 0) AS totalCount,
@@ -57,12 +61,11 @@ SELECT
     -- KMK <--
     coalesce(MC.categories, '0') AS categories
 FROM mangas M
-LEFT JOIN (
-    SELECT merged.manga_id,merged.merge_id
-    FROM merged
-    GROUP BY merged.merge_id
-) AS ME
-ON ME.merge_id = M._id
+-- KMK -->
+-- Dead ME self-join removed: it was never referenced by the SELECT or
+-- the aggregate (which joins merged itself), and GROUP BY merge_id
+-- only picked an arbitrary child row.
+-- KMK <--
 LEFT JOIN(
     SELECT
         ME.merge_id,
@@ -82,7 +85,12 @@ LEFT JOIN(
     AND chapters.scanlator = excluded_scanlators.scanlator
     LEFT JOIN history
     ON chapters._id = history.chapter_id
-    LEFT JOIN merged ME
+    -- KMK -->
+    -- INNER JOIN: chapters whose manga is not a merged child formed a
+    -- NULL merge_id group that could never match a manga row; skip
+    -- aggregating them instead of grouping the whole table first.
+    -- KMK <--
+    JOIN merged ME
     ON ME.manga_id = chapters.manga_id
     WHERE ex_scanlator IS NULL
     GROUP BY ME.merge_id

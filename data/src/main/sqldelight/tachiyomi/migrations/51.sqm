@@ -1,0 +1,21 @@
+-- KMK -->
+-- Batch 2 index pass: composite/partial indexes for hot library, sync
+-- and history paths, plus drops of indexes now covered elsewhere
+-- (chapters_manga_id_index is left-prefix-covered by
+-- idx_chapters_manga_source_order; history.chapter_id is UNIQUE;
+-- eh_favorites_alternatives (gid, token) is left-prefix-covered by
+-- its UNIQUE constraint).
+CREATE INDEX idx_merged_manga_id ON merged(manga_id);
+CREATE INDEX idx_mangas_source_url ON mangas(source, url);
+CREATE INDEX idx_mangas_favorite_modified_at ON mangas(favorite_modified_at) WHERE favorite_modified_at IS NOT NULL;
+CREATE INDEX idx_mangas_is_syncing ON mangas(is_syncing) WHERE is_syncing = 1;
+CREATE INDEX idx_chapters_manga_url ON chapters(manga_id, url);
+CREATE INDEX idx_chapters_date_fetch ON chapters(date_fetch);
+CREATE INDEX idx_chapters_date_upload ON chapters(date_upload);
+CREATE INDEX idx_chapters_read_progress ON chapters(manga_id) WHERE read = 1 OR last_page_read != 0;
+CREATE INDEX idx_chapters_is_syncing ON chapters(is_syncing) WHERE is_syncing = 1;
+CREATE INDEX idx_mangas_categories_manga_category ON mangas_categories(manga_id, category_id);
+DROP INDEX IF EXISTS chapters_manga_id_index;
+DROP INDEX IF EXISTS history_history_chapter_id_index;
+DROP INDEX IF EXISTS eh_favorites_alternatives_gid_token_index;
+-- KMK <--

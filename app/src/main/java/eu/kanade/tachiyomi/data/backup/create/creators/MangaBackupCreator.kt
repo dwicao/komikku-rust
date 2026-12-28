@@ -107,8 +107,20 @@ class MangaBackupCreator(
         if (options.history) {
             val historyByMangaId = getHistory.await(manga.id)
             if (historyByMangaId.isNotEmpty()) {
-                val history = historyByMangaId.map { history ->
-                    val chapter = handler.awaitOne { chaptersQueries.getChapterById(history.chapterId) }
+                // KMK -->
+                // Was one getChapterById query per history row (N+1);
+                // fetch all referenced chapters in bulk. Rows whose
+                // chapter no longer exists are skipped instead of
+                // aborting the whole backup via awaitOne.
+                // KMK <--
+                val chaptersById = historyByMangaId.map { it.chapterId }.distinct()
+                    .chunked(900)
+                    .flatMap { chunk ->
+                        handler.awaitList { chaptersQueries.getChaptersByIds(chunk) }
+                    }
+                    .associateBy { it._id }
+                val history = historyByMangaId.mapNotNull { history ->
+                    val chapter = chaptersById[history.chapterId] ?: return@mapNotNull null
                     BackupHistory(chapter.url, history.readAt?.time ?: 0L, history.readDuration)
                 }
                 if (history.isNotEmpty()) {

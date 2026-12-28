@@ -18,6 +18,12 @@ selectByMangaId:
 SELECT * FROM search_tags
 WHERE manga_id = ?;
 
+-- KMK -->
+selectByMangaIds:
+SELECT * FROM search_tags
+WHERE manga_id IN ?;
+-- KMK <--
+
 deleteByManga:
 DELETE FROM search_tags WHERE manga_id = ?;
 
@@ -29,5 +35,9 @@ insertItem:
 INSERT INTO search_tags (_id, manga_id, namespace, name, type)
 VALUES ?;
 
+-- KMK -->
+-- Was DELETE FROM search_titles (wrong table): tags were never cleared
+-- and titles got wiped twice when both deleteAll queries ran.
+-- KMK <--
 deleteAll:
-DELETE FROM search_titles;
+DELETE FROM search_tags;

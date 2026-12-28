@@ -105,6 +105,20 @@ class AppModule(val app: Application) : InjektModule {
                             override fun createConnection(name: String): SQLiteConnection {
                                 return driver.open(name).apply {
                                     execSQL("PRAGMA busy_timeout = 3000")
+                                    // KMK -->
+                                    // WAL + NORMAL sync is crash-consistent
+                                    // (a power loss can lose the last
+                                    // transaction, never corrupt the DB) and
+                                    // far cheaper than FULL per commit;
+                                    // MEMORY temp store keeps sorts/group-bys
+                                    // off flash; 16 MiB page cache.
+                                    // SQLCipher path above intentionally
+                                    // unchanged (different connection setup).
+                                    // KMK <--
+                                    execSQL("PRAGMA journal_mode = WAL")
+                                    execSQL("PRAGMA synchronous = NORMAL")
+                                    execSQL("PRAGMA temp_store = MEMORY")
+                                    execSQL("PRAGMA cache_size = -16000")
                                 }
                             }
                         }

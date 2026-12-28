@@ -10,7 +10,9 @@ import eu.kanade.tachiyomi.util.lang.compareToCaseInsensitiveNaturalOrder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -41,6 +43,13 @@ internal class ArchivePageLoader(
     // encrypted archives, and every Rust failure.
     private var batchEntries: Map<String, RustDownloader.CbzEntry>? = null
     // KMK <--
+    // KMK -->
+    // Loader-owned scope for LOAD_INTO_MEMORY preloads: cancelled in
+    // recycle() so leaving the chapter stops in-flight archive reads
+    // instead of leaking untracked async jobs per entry.
+    // KMK <--
+    private val loadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     // SY -->
     private val mutex = Mutex()
     private val context: Application by injectLazy()
@@ -106,7 +115,9 @@ internal class ArchivePageLoader(
                 val imageBytesDeferred: Deferred<ByteArray>? =
                     when (readerPreferences.archiveReaderMode.get()) {
                         ReaderPreferences.ArchiveReaderMode.LOAD_INTO_MEMORY -> {
-                            CoroutineScope(Dispatchers.IO).async {
+                            // KMK -->
+                            loadScope.async {
+                                // KMK <--
                                 mutex.withLock {
                                     reader.getInputStream(entry.name)!!.buffered().use { stream ->
                                         stream.readBytes()
@@ -128,7 +139,9 @@ internal class ArchivePageLoader(
                         // batch offsets). DEFLATE falls back to Rust
                         // extraction, everything else to the mmap reader.
                         rustSliceStream(entry.name)
-                            ?: rustExtractedFile(entry.name)?.inputStream()
+                            // KMK -->
+                            ?: rustExtractedFile(entry.name, i)?.inputStream()
+                            // KMK <--
                             ?: imageBytes?.copyOf()?.inputStream()
                             ?: reader.getInputStream(entry.name)!!
                         // KMK <--
@@ -183,12 +196,17 @@ internal class ArchivePageLoader(
      * DEFLATE entry, Rust unavailable/failure) so the caller keeps the
      * established stream source.
      */
-    private fun rustExtractedFile(entryName: String): File? {
+    // KMK -->
+    // Dest is keyed by page index (unique per chapter), not a 32-bit
+    // name hash that could collide across entries and overwrite a
+    // file another stream is still reading.
+    // KMK <--
+    private fun rustExtractedFile(entryName: String, index: Int): File? {
         val archive = archiveFile ?: return null
         if (reader.encrypted || !RustDownloader.isAvailable) return null
         return try {
             tmpDir.mkdirs()
-            val dest = File(tmpDir, "rust_${entryName.hashCode()}.bin")
+            val dest = File(tmpDir, "rust_${index}.bin")
             if (RustDownloader.extractStoredEntry(archive.absolutePath, entryName, dest.absolutePath)) {
                 dest
             } else {
@@ -201,6 +219,9 @@ internal class ArchivePageLoader(
     // KMK <--
 
     override fun recycle() {
+        // KMK -->
+        loadScope.cancel()
+        // KMK <--
         super.recycle()
         reader.close()
         // SY -->

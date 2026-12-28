@@ -285,11 +285,14 @@ class UpdatesScreenModel(
      */
     fun markUpdatesRead(updates: List<UpdatesItem>, read: Boolean) {
         screenModelScope.launchIO {
+            // KMK -->
+            // Was one getChapter query per selected chapter (N+1).
+            // KMK <--
             setReadStatus.await(
                 read = read,
-                chapters = updates
-                    .mapNotNull { getChapter.await(it.update.chapterId) }
-                    .toTypedArray(),
+                // KMK -->
+                chapters = getChapter.await(updates.map { it.update.chapterId }).toTypedArray(),
+                // KMK <--
             )
         }
         toggleAllSelection(false)
@@ -315,13 +318,19 @@ class UpdatesScreenModel(
      */
     private fun downloadChapters(updatesItem: List<UpdatesItem>) {
         screenModelScope.launchNonCancellable {
+            // KMK -->
+            val chaptersById = getChapter.await(updatesItem.map { it.update.chapterId })
+                .associateBy { it.id }
+            // KMK <--
             val groupedUpdates = updatesItem.groupBy { it.update.mangaId }.values
             for (updates in groupedUpdates) {
                 val mangaId = updates.first().update.mangaId
                 val manga = getManga.await(mangaId) ?: continue
                 // Don't download if source isn't available
                 sourceManager.get(manga.source) ?: continue
-                val chapters = updates.mapNotNull { getChapter.await(it.update.chapterId) }
+                // KMK -->
+                val chapters = updates.mapNotNull { chaptersById[it.update.chapterId] }
+                // KMK <--
                 downloadManager.downloadChapters(manga, chapters)
             }
         }
@@ -334,13 +343,19 @@ class UpdatesScreenModel(
      */
     fun deleteChapters(updatesItem: List<UpdatesItem>) {
         screenModelScope.launchNonCancellable {
+            // KMK -->
+            val chaptersById = getChapter.await(updatesItem.map { it.update.chapterId })
+                .associateBy { it.id }
+            // KMK <--
             updatesItem
                 .groupBy { it.update.mangaId }
                 .entries
                 .forEach { (mangaId, updates) ->
                     val manga = getManga.await(mangaId) ?: return@forEach
                     val source = sourceManager.get(manga.source) ?: return@forEach
-                    val chapters = updates.mapNotNull { getChapter.await(it.update.chapterId) }
+                    // KMK -->
+                    val chapters = updates.mapNotNull { chaptersById[it.update.chapterId] }
+                    // KMK <--
                     downloadManager.deleteChapters(
                         chapters,
                         manga,

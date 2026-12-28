@@ -18,6 +18,17 @@ class GetChapter(
         }
     }
 
+    // KMK -->
+    suspend fun await(ids: List<Long>): List<Chapter> {
+        return try {
+            chapterRepository.getChaptersByIds(ids)
+        } catch (e: Exception) {
+            logcat(LogPriority.ERROR, e)
+            emptyList()
+        }
+    }
+    // KMK <--
+
     suspend fun await(url: String, mangaId: Long): Chapter? {
         return try {
             chapterRepository.getChapterByUrlAndMangaId(url, mangaId)

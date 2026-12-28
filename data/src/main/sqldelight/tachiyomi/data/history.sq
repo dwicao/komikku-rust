@@ -9,7 +9,10 @@ CREATE TABLE history(
     ON DELETE CASCADE
 );
 
-CREATE INDEX history_history_chapter_id_index ON history(chapter_id);
+-- KMK -->
+-- history_history_chapter_id_index dropped (Batch 2): chapter_id is
+-- UNIQUE, so its autoindex already serves chapter lookups. See 51.sqm.
+-- KMK <--
 CREATE INDEX idx_history_last_read ON history(last_read) WHERE last_read > 0;
 
 getHistoryByMangaId:

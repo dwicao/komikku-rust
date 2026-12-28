@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.data.cache
 import android.content.Context
 import android.text.format.Formatter
 import com.jakewharton.disklrucache.DiskLruCache
+import eu.kanade.tachiyomi.data.download.RustDownloader
 import eu.kanade.tachiyomi.source.PagePreviewPage
 import eu.kanade.tachiyomi.util.storage.DiskUtil
 import eu.kanade.tachiyomi.util.storage.saveTo
@@ -55,7 +56,12 @@ class PagePreviewCache(private val context: Context) {
      * Returns real size of directory.
      */
     private val realSize: Long
-        get() = DiskUtil.getDirectorySize(cacheDir)
+        // KMK -->
+        // Rust single-pass native walk first (no Kotlin recursion or
+        // listFiles allocations); DiskUtil remains the fallback.
+        // KMK <--
+        get() = RustDownloader.dirSize(cacheDir.absolutePath)
+            .takeIf { it >= 0 } ?: DiskUtil.getDirectorySize(cacheDir)
 
     /**
      * Returns real size of directory in human readable format.

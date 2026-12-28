@@ -14,6 +14,10 @@ interface CategoryRepository {
 
     suspend fun getCategoriesByMangaId(mangaId: Long): List<Category>
 
+    // KMK -->
+    suspend fun getCategoriesByMangaIds(mangaIds: List<Long>): Map<Long, List<Category>>
+    // KMK <--
+
     fun getCategoriesByMangaIdAsFlow(mangaId: Long): Flow<List<Category>>
 
     // SY -->

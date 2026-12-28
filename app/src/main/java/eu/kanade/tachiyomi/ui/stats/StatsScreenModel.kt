@@ -124,9 +124,16 @@ class StatsScreenModel(
 
     private suspend fun getMangaTrackMap(libraryManga: List<LibraryManga>): Map<Long, List<Track>> {
         val loggedInTrackerIds = loggedInTrackers.map { it.id }.toHashSet()
+        // KMK -->
+        // Was one getTracks query per manga (N+1 over the whole
+        // library); fetch all tracks for the library in bulk instead.
+        val tracksByMangaId = getTracks.await(libraryManga.map { it.id })
+        // KMK <--
         return libraryManga.associate { manga ->
-            val tracks = getTracks.await(manga.id)
+            // KMK -->
+            val tracks = tracksByMangaId[manga.id].orEmpty()
                 .fastFilter { it.trackerId in loggedInTrackerIds }
+            // KMK <--
 
             manga.id to tracks
         }

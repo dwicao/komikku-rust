@@ -15,9 +15,17 @@ interface MangaMetadataRepository {
 
     suspend fun getTagsById(id: Long): List<SearchTag>
 
+    // KMK -->
+    suspend fun getTagsByMangaIds(ids: List<Long>): List<SearchTag>
+    // KMK <--
+
     fun subscribeTagsById(id: Long): Flow<List<SearchTag>>
 
     suspend fun getTitlesById(id: Long): List<SearchTitle>
+
+    // KMK -->
+    suspend fun getTitlesByMangaIds(ids: List<Long>): List<SearchTitle>
+    // KMK <--
 
     fun subscribeTitlesById(id: Long): Flow<List<SearchTitle>>
 

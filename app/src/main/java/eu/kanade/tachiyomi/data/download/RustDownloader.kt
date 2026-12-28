@@ -638,6 +638,40 @@ object RustDownloader {
 
     private external fun nativeValidateBackup(path: String): String?
 
+    // KMK -->
+    /**
+     * FD-backed backup validation for SAF `content://` URIs. [fd] must
+     * come from ParcelFileDescriptor.detachFd(): ownership transfers
+     * to Rust, which closes it after reading.
+     */
+    fun validateBackupFd(fd: Int): JSONObject? {
+        if (!isAvailable) return null
+        return try {
+            nativeValidateBackupFd(fd)?.let { JSONObject(it) }
+        } catch (e: Throwable) {
+            null
+        }
+    }
+
+    private external fun nativeValidateBackupFd(fd: Int): String?
+
+    /**
+     * Recursive directory size from Rust (single native walk instead of
+     * Kotlin recursion + listFiles allocations). -1 when Rust is
+     * unavailable or the path is empty, so callers fall back cleanly.
+     */
+    fun dirSize(path: String): Long {
+        if (!isAvailable || path.isEmpty()) return -1L
+        return try {
+            nativeDirSize(path)
+        } catch (e: Throwable) {
+            -1L
+        }
+    }
+
+    private external fun nativeDirSize(path: String): Long
+    // KMK <--
+
     private external fun nativeDiffChapterUrls(existingJson: String, fetchedJson: String): String?
 
     private external fun nativeRequestStop(stop: Boolean)
