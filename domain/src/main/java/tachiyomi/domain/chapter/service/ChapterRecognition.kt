@@ -47,7 +47,6 @@ object ChapterRecognition {
         RustChapterRecognition.parseChapterNumber(mangaTitle, chapterName, chapterNumber)?.let { return it }
         // KMK <--
 
-
         // Get chapter title with lower case
         val cleanChapterName = chapterName.lowercase()
             // Remove manga title from chapter title.
