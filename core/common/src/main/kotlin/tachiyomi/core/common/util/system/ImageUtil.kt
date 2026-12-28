@@ -384,27 +384,14 @@ object ImageUtil {
     fun chooseBackground(context: Context, imageSource: BufferedSource): Drawable {
         // KMK -->
         // Only 8 border pixels are sampled below, so decode at a reduced
-        // target size instead of full resolution (a 4000px page into a
+        // sample size instead of full resolution (a 4000px page into a
         // ~512px bitmap): the sampled fractions scale with the bitmap.
-        // At scale 1 (small pages) behavior is identical to before.
-        var sampleSize = 1
-        var sourceWidth = 0
-        var sourceHeight = 0
+        // At sample size 1 (small pages) behavior is identical to before.
         val decoder = ImageDecoder.newInstance(imageSource.inputStream())
-        val image = decoder?.decode(
-            object : ImageDecoder.OnHeaderDecodedListener {
-                override fun onHeaderDecoded(
-                    imageDecoder: ImageDecoder,
-                    info: ImageDecoder.ImageInfo,
-                    source: ImageDecoder.SourceInfo,
-                ) {
-                    sourceWidth = info.size.width
-                    sourceHeight = info.size.height
-                    sampleSize = maxOf(1, maxOf(sourceWidth, sourceHeight) / 512)
-                    imageDecoder.setTargetSampleSize(sampleSize)
-                }
-            },
-        )
+        val sourceWidth = decoder?.width ?: 0
+        val sourceHeight = decoder?.height ?: 0
+        val sampleSize = maxOf(1, maxOf(sourceWidth, sourceHeight) / 512)
+        val image = decoder?.decode(sampleSize = sampleSize)
         decoder?.recycle()
         // KMK <--
 
