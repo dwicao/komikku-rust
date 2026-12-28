@@ -38,7 +38,7 @@ use std::time::Duration;
 /// every await point that can block (gate waits, backoff sleeps, stream
 /// reads), which keeps pause/stop responsive even while the owning JNI
 /// call blocks a Kotlin IO thread.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct TokenInner {
     flag: AtomicBool,
     notify: tokio::sync::Notify,
