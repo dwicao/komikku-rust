@@ -122,7 +122,10 @@ class Tester {
 
         val getCategories = mockk<GetCategories>()
         coEvery { getCategories.await() } returns categories
-        coEvery { getCategories.await(any()) } returns categories
+        // KMK -->
+        // any<Long>() disambiguates from the bulk await(List<Long>) overload.
+        // KMK <--
+        coEvery { getCategories.await(any<Long>()) } returns categories
 
         val getFavoriteEntries = mockk<GetFavoriteEntries>()
         coEvery { getFavoriteEntries.await() } returns favoriteEntries
