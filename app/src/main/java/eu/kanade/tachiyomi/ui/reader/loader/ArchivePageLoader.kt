@@ -2,9 +2,7 @@ package eu.kanade.tachiyomi.ui.reader.loader
 
 import android.app.Application
 import com.hippo.unifile.UniFile
-// KMK -->
 import eu.kanade.tachiyomi.data.download.RustDownloader
-// KMK <--
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
