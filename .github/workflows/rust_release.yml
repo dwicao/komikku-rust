@@ -1,7 +1,7 @@
 name: Rust Release Builder
 # KMK -->
 # Fork-local release workflow: build the FOSS release APKs (the Rust
-# downloader .so files are built from rust/komikku-downloader first),
+# downloader .so files are built from rust/crates/komikku-downloader first),
 # sign them with the public AOSP test key, and attach them to a GitHub
 # release for the pushed rust-v* tag.
 #
@@ -45,6 +45,11 @@ jobs:
 
       - name: Add Android Rust targets
         run: rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
 
       - name: Build Rust downloader (.so for Android ABIs)
         run: bash .github/scripts/build-rust-android.sh

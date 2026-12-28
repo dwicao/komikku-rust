@@ -7,6 +7,7 @@ on:
       # KMK -->
       - feat/rust-downloader
       - feat/fix-download-range
+      - feat/rust-core-phase1
       # KMK <--
     paths:
       - '**'
@@ -56,11 +57,40 @@ jobs:
       - name: Add Android Rust targets
         run: rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
 
+      # KMK -->
+      - name: Add Rust lint components
+        run: rustup component add rustfmt clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+      # KMK <--
+
       - name: Build Rust downloader (.so for Android ABIs)
         run: bash .github/scripts/build-rust-android.sh
 
-      - name: Test Rust downloader (host)
-        run: cargo test --manifest-path rust/komikku-downloader/Cargo.toml
+      - name: Test Rust workspace (host)
+        run: cargo test --manifest-path rust/Cargo.toml
+
+      # Non-blocking until the workspace has had a full formatter pass in
+      # CI (Phase 7); failures here are visible in the log but must not
+      # turn the build red over style alone.
+      - name: Check Rust formatting (non-blocking)
+        continue-on-error: true
+        run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+
+      - name: Clippy Rust workspace (non-blocking)
+        continue-on-error: true
+        run: cargo clippy --manifest-path rust/Cargo.toml --all-targets
+
+      - name: Upload Rust lockfile
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-lockfile-${{ github.sha }}
+          path: rust/Cargo.lock
+          if-no-files-found: error
       # KMK <--
 
       # KMK -->

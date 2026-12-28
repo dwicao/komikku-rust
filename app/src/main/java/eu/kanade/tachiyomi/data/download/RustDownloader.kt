@@ -6,7 +6,7 @@ import tachiyomi.core.common.util.system.logcat
 // KMK -->
 /**
  * JNI bridge to the Rust bulk download engine (`libkomikku_downloader.so`,
- * source in `rust/komikku-downloader`, built by GitHub CI into
+ * source in `rust/crates/komikku-downloader`, built by GitHub CI into
  * `app/src/main/jniLibs/<abi>/`).
  *
  * The library is optional at runtime: when it is missing for an ABI (or

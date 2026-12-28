@@ -31,14 +31,22 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinSet;
 
-/// Process-wide stop flag, flipped by Kotlin pause/stop/clear through JNI.
-static STOP: AtomicBool = AtomicBool::new(false);
+/// Process-wide cancellation token (komikku-core), flipped by Kotlin
+/// pause/stop/clear through JNI.
+static CANCEL: OnceLock<komikku_core::CancellationToken> = OnceLock::new();
+
+fn cancellation() -> &'static komikku_core::CancellationToken {
+    CANCEL.get_or_init(komikku_core::CancellationToken::new)
+}
+
+fn is_stopped() -> bool {
+    cancellation().is_cancelled()
+}
 /// Per-host gates, shared across all concurrent chapter calls in the process.
 static HOSTS: OnceLock<Mutex<HashMap<String, Arc<HostGate>>>> = OnceLock::new();
 /// Global in-flight semaphore, created from the first call's `global_limit`.
@@ -178,7 +186,7 @@ impl HostGate {
     /// Waits until a request may start. Returns `false` when stopped.
     async fn acquire(&self) -> bool {
         loop {
-            if STOP.load(Ordering::Relaxed) {
+            if is_stopped() {
                 return false;
             }
             let wait = {
@@ -418,17 +426,7 @@ fn get_client(manifest: &Manifest) -> reqwest::Client {
 /// Sleeps in short slices so a pause/stop interrupts backoff promptly.
 /// Returns `false` when stopped.
 async fn sleep_or_stopped(duration: Duration) -> bool {
-    let deadline = Instant::now() + duration;
-    loop {
-        if STOP.load(Ordering::Relaxed) {
-            return false;
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return true;
-        }
-        tokio::time::sleep((deadline - now).min(Duration::from_millis(200))).await;
-    }
+    cancellation().sleep_or_cancelled(duration).await
 }
 
 enum PageResult {
@@ -469,7 +467,7 @@ async fn download_page(
     let max_attempts = config.max_attempts.max(1) as u32;
 
     for attempt in 1..=max_attempts {
-        if STOP.load(Ordering::Relaxed) {
+        if is_stopped() {
             return stopped();
         }
         let gate = get_gate(
@@ -483,7 +481,7 @@ async fn download_page(
         // Global permit, acquired with a stop-aware wait: a paused engine
         // must not leave tasks parked on the semaphore forever.
         let permit = loop {
-            if STOP.load(Ordering::Relaxed) {
+            if is_stopped() {
                 gate.on_failure();
                 return stopped();
             }
@@ -529,7 +527,7 @@ async fn download_page(
                             let mut first: Vec<u8> = Vec::new();
                             let mut stream_error: Option<String> = None;
                             loop {
-                                if STOP.load(Ordering::Relaxed) {
+                                if is_stopped() {
                                     stream_error = Some("stopped".to_string());
                                     break;
                                 }
@@ -552,7 +550,7 @@ async fn download_page(
                                 }
                             }
                             match stream_error {
-                                Some(err) if STOP.load(Ordering::Relaxed) => {
+                                Some(err) if is_stopped() => {
                                     let _ = tokio::fs::remove_file(&tmp_path).await;
                                     gate.on_failure();
                                     return stopped();
@@ -617,7 +615,7 @@ async fn download_page(
                 }
             }
             Err(e) => {
-                if STOP.load(Ordering::Relaxed) {
+                if is_stopped() {
                     gate.on_failure();
                     return stopped();
                 }
@@ -730,25 +728,23 @@ async fn run(manifest_path: &str, progress_path: &str) -> String {
             last_write = Instant::now();
         }
     }
-    if STOP.load(Ordering::Relaxed) {
+    if is_stopped() {
         progress.stopped = true;
     }
     write_progress(progress_path, &progress);
     serde_json::to_string(&progress).unwrap_or_else(|_| "{}".to_string())
 }
 
-/// Runs one manifest to completion on a fresh multi-thread Tokio runtime
-/// and returns the final progress JSON (also written to `progress_path`).
+/// Runs one manifest to completion on the shared komikku-core Tokio
+/// runtime and returns the final progress JSON (also written to
+/// `progress_path`). Concurrent Kotlin chapter calls block concurrently
+/// on the same runtime; cancellation goes through the shared token.
 pub fn download_manifest(manifest_path: &str, progress_path: &str) -> String {
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(e) => return error_result(&format!("runtime: {e}")),
-    };
-    runtime.block_on(run(manifest_path, progress_path))
+    komikku_core::init_logging();
+    log::info!("rust download batch starting: manifest={manifest_path}");
+    let result = komikku_core::shared_runtime().block_on(run(manifest_path, progress_path));
+    log::info!("rust download batch finished");
+    result
 }
 
 // --- JNI boundary (called from eu.kanade.tachiyomi.data.download.RustDownloader) ---
@@ -793,7 +789,11 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nat
     _this: JObject<'_>,
     stop: jboolean,
 ) {
-    STOP.store(stop != 0, Ordering::Relaxed);
+    if stop != 0 {
+        cancellation().cancel();
+    } else {
+        cancellation().reset();
+    }
 }
 
 #[cfg(test)]
