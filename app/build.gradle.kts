@@ -111,9 +111,17 @@ android {
     splits {
         abi {
             isEnable = true
-            isUniversalApk = true
+            // KMK -->
+            // -Pkmk-arm64-only (fork CI, Samsung DeX): single arm64-v8a APK
+            // instead of four splits + universal. Default unchanged.
+            isUniversalApk = !Config.kmkArm64Only
             reset()
-            include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
+            if (Config.kmkArm64Only) {
+                include("arm64-v8a")
+            } else {
+                include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
+            }
+            // KMK <--
         }
     }
 

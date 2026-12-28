@@ -59,10 +59,21 @@ build_target() {
     "app/src/main/jniLibs/$abi/libkomikku_downloader.so"
 }
 
-build_target aarch64-linux-android arm64-v8a aarch64-linux-android21-clang
-build_target armv7-linux-androideabi armeabi-v7a armv7a-linux-androideabi21-clang
-build_target i686-linux-android x86 i686-linux-android21-clang
-build_target x86_64-linux-android x86_64 x86_64-linux-android21-clang
+# KMK -->
+# Optional ABI subset for CI (space-separated, e.g. RUST_ABIS="arm64-v8a").
+# Default keeps the historical all-ABI behavior.
+RUST_ABIS="${RUST_ABIS:-arm64-v8a armeabi-v7a x86 x86_64}"
+contains_abi() {
+  case " $RUST_ABIS " in
+    *" $1 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+contains_abi arm64-v8a && build_target aarch64-linux-android arm64-v8a aarch64-linux-android21-clang || true
+contains_abi armeabi-v7a && build_target armv7-linux-androideabi armeabi-v7a armv7a-linux-androideabi21-clang || true
+contains_abi x86 && build_target i686-linux-android x86 i686-linux-android21-clang || true
+contains_abi x86_64 && build_target x86_64-linux-android x86_64 x86_64-linux-android21-clang || true
+# KMK <--
 
 echo "=== Built native libraries ==="
 ls -lh app/src/main/jniLibs/*/libkomikku_downloader.so

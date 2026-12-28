@@ -81,7 +81,12 @@ class ReleaseServiceImpl(
         return if (!isFoss) {
             map[Build.SUPPORTED_ABIS[0]] ?: map[null]
         } else {
-            map[FOSS]
+            // KMK -->
+            // Fork releases publish a single foss-arm64-v8a asset; prefer it
+            // explicitly so a future universal asset cannot shadow it in
+            // the name-based map above.
+            release.assets.firstOrNull { "-foss-arm64-v8a" in it.name }?.downloadLink ?: map[FOSS]
+            // KMK <--
         }
     }
 

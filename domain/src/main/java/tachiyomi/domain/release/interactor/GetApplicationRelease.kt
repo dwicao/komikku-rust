@@ -26,7 +26,7 @@ class GetApplicationRelease(
         val newerReleases = service.releaseNotes(arguments)
             .filter { !it.preRelease }
             .mapNotNull { release ->
-                parseReleaseVersion(arguments.isPreview, release.version)
+                parseReleaseVersion(arguments.isPreview && !arguments.isForkRepository(), release.version)
                     ?.takeIf { compareReleaseVersions(it, currentVersion) > 0 }
                     ?.let { release to it }
             }
@@ -49,7 +49,7 @@ class GetApplicationRelease(
         val currentVersion = arguments.currentVersion()
         val latest = service.releaseNotes(arguments)
             .filter { !it.preRelease }
-            .map { release -> release to parseReleaseVersion(arguments.isPreview, release.version) }
+            .map { release -> release to parseReleaseVersion(arguments.isPreview && !arguments.isForkRepository(), release.version) }
             .filter { (_, version) ->
                 // Keep every release if the installed version can't be parsed
                 currentVersion == null ||
@@ -68,8 +68,18 @@ class GetApplicationRelease(
      *
      * Release (stable) version compares with current's [Arguments.versionName] ("v0.1.2").
      */
+    /**
+     * Fork releases (dwicao/komikku-rust, tags like "rust-v1.14.3.3") always
+     * use stable version comparison against [Arguments.versionName], even
+     * for preview builds whose commit-count comparison could never match a
+     * rust-v* tag.
+     */
+    private fun Arguments.isForkRepository(): Boolean = repository == "dwicao/komikku-rust"
+
     private fun Arguments.currentVersion(): List<Int>? {
-        return if (isPreview) {
+        return if (isForkRepository()) {
+            parseReleaseVersion(isPreview = false, versionTag = versionName)
+        } else if (isPreview) {
             listOf(commitCount)
         } else {
             parseReleaseVersion(isPreview = false, versionTag = versionName)

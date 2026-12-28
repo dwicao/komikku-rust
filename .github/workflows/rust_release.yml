@@ -44,7 +44,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Add Android Rust targets
-        run: rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+        run: rustup target add aarch64-linux-android
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
@@ -56,6 +56,8 @@ jobs:
           # Final release builds use full LTO (workspace default for push
           # CI is thin LTO to keep intermediate builds affordable).
           CARGO_PROFILE_RELEASE_LTO: fat
+          # Fork releases target Samsung DeX only: one ABI instead of four.
+          RUST_ABIS: arm64-v8a
         run: bash .github/scripts/build-rust-android.sh
 
       - name: Set up gradle
@@ -63,7 +65,7 @@ jobs:
 
       # FOSS variant needs no google-services.json / signing secrets.
       - name: Build app (FOSS release)
-        run: ./gradlew assembleFoss -Penable-updater
+        run: ./gradlew assembleFoss -Penable-updater -Pkmk-arm64-only
 
       - name: Fetch AOSP test key
         run: |
@@ -154,9 +156,9 @@ jobs:
             limiting, classified retries with jittered backoff, and
             `Retry-After` handling for bulk chapter downloads, plus the
             Rust CBZ archive writer, image header probes, chapter parser
-            and chapter diffs. This build uses full Rust LTO. Pick the
-            `arm64-v8a` APK unless your device is armeabi-v7a/x86/x86_64;
-            `universal` works everywhere but is larger.
+            and chapter diffs. This build uses full Rust LTO and ships a
+            single `arm64-v8a` APK (Samsung DeX and other arm64 devices) —
+            the only variant this fork publishes.
 
             Each APK has a matching `.sha256` checksum file beside it
             (verify with `sha256sum -c <file>.sha256`).

@@ -55,11 +55,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Add Android Rust targets
-        run: rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+        run: rustup target add aarch64-linux-android
 
       # KMK -->
       - name: Add Rust lint components
-        run: rustup component add rustfmt clippy
+        run: rustup component add rustfmt
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
@@ -68,6 +68,9 @@ jobs:
       # KMK <--
 
       - name: Build Rust downloader (.so for Android ABIs)
+        env:
+          # Fork CI targets Samsung DeX only: one ABI instead of four.
+          RUST_ABIS: arm64-v8a
         run: bash .github/scripts/build-rust-android.sh
 
       - name: Test Rust workspace (host)
@@ -79,10 +82,6 @@ jobs:
       - name: Check Rust formatting (non-blocking)
         continue-on-error: true
         run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
-
-      - name: Clippy Rust workspace (non-blocking)
-        continue-on-error: true
-        run: cargo clippy --manifest-path rust/Cargo.toml --all-targets
 
       - name: Upload Rust lockfile
         if: always()
@@ -125,9 +124,9 @@ jobs:
         # compiled in when the secret exists; forks build preview without it.
         run: |
           if [ -n "${{ secrets.GOOGLE_SERVICES_JSON }}" ]; then
-            ./gradlew assemblePreview -Pinclude-telemetry -Penable-updater
+            ./gradlew assemblePreview -Pinclude-telemetry -Penable-updater -Pkmk-arm64-only
           else
-            ./gradlew assemblePreview -Penable-updater
+            ./gradlew assemblePreview -Penable-updater -Pkmk-arm64-only
           fi
         # KMK <--
 
@@ -145,50 +144,8 @@ jobs:
           name: test-report-${{ github.sha }}
           path: app/build/reports/tests/testDebugUnitTest
 
-      - name: Sign APK
-        # KMK -->
-        # Preview APKs are already debug-signed; re-signing with the
-        # release key only happens when the fork carries those secrets.
-        if: env.HAS_SIGNING_KEY == 'true'
-        # KMK <--
-        uses: r0adkll/sign-android-release@f30bdd30588842ac76044ecdbd4b6d0e3e813478
-        with:
-          releaseDirectory: app/build/outputs/apk/preview
-          signingKeyBase64: ${{ secrets.SIGNING_KEY }}
-          alias: ${{ secrets.ALIAS }}
-          keyStorePassword: ${{ secrets.KEY_STORE_PASSWORD }}
-          keyPassword: ${{ secrets.KEY_PASSWORD }}
-        env:
-          BUILD_TOOLS_VERSION: '35.0.1'
-
-      - name: Rename apk
-        id: current_commit
-        run: |
-          set -e
-          version_tag=$(echo ${GITHUB_REF/refs\/heads\//} | sed -r 's/^refs\/(heads|tags)\///' | sed -r 's/[-\/]+/_/g')
-          commit_count=$(git rev-list --count HEAD)
-          echo "VERSION_TAG=$version_tag"
-          echo "VERSION_TAG=$version_tag" >> $GITHUB_OUTPUT
-          echo "COMMIT_COUNT=$commit_count"
-          echo "COMMIT_COUNT=$commit_count" >> $GITHUB_OUTPUT
-          # KMK -->
-          # Matches both the re-signed (-signed) and debug-signed outputs;
-          # prefer the -signed variant when both glob hits exist.
-          apk=$(ls app/build/outputs/apk/preview/app-universal-preview*-signed.apk 2>/dev/null | head -n 1)
-          if [ -z "$apk" ]; then
-            apk=$(ls app/build/outputs/apk/preview/app-universal-preview*.apk | head -n 1)
-          fi
-          mv "$apk" Komikku-$version_tag-r$commit_count.apk
-          # KMK <--
-
-      - name: Upload APK
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: Komikku-${{ steps.current_commit.outputs.VERSION_TAG }}-r${{ steps.current_commit.outputs.COMMIT_COUNT }}.apk
-          path: ./*.apk
-
-      - name: Upload mapping
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: mapping-${{ github.sha }}
-          path: app/build/outputs/mapping/preview
+      # KMK -->
+      # Fork CI no longer signs/uploads push artifacts: assemblePreview
+      # above already proves packaging, and the only published APK is the
+      # foss-arm64-v8a from rust_release.yml. Keeps push CI fast.
+      # KMK <--

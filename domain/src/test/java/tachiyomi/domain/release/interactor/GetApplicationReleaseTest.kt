@@ -405,5 +405,67 @@ class GetApplicationReleaseTest {
         (compareReleaseVersions(listOf(1, 10), listOf(1, 9, 9)) > 0) shouldBe true
         (compareReleaseVersions(listOf(1), listOf(1, 0, 1)) < 0) shouldBe true
     }
+
+    @Test
+    fun `When parsing fork tags expect stable versions`() {
+        parseReleaseVersion(isPreview = false, versionTag = "rust-v1.14.3.3") shouldBe listOf(1, 14, 3, 3)
+        parseReleaseVersion(isPreview = false, versionTag = "rust-v1.14.4") shouldBe listOf(1, 14, 4)
+    }
+
+    @Test
+    fun `When fork has newer rust release expect new update`() = runTest {
+        val releases = listOf(release("rust-v1.14.3.3"))
+        coEvery { releaseService.releaseNotes(any()) } returns releases
+
+        val result = getApplicationRelease.await(
+            GetApplicationRelease.Arguments(
+                isFoss = true,
+                isPreview = false,
+                commitCount = 0,
+                versionName = "1.14.3",
+                repository = "dwicao/komikku-rust",
+            ),
+        )
+
+        result shouldBe GetApplicationRelease.Result.NewUpdate(releases.getLatest()!!)
+    }
+
+    @Test
+    fun `When fork preview build expect new update from version name`() = runTest {
+        // Preview commit-count comparison can never match rust-v* tags, so
+        // fork preview builds compare by versionName like stable builds.
+        val releases = listOf(release("rust-v1.14.3.3"))
+        coEvery { releaseService.releaseNotes(any()) } returns releases
+
+        val result = getApplicationRelease.await(
+            GetApplicationRelease.Arguments(
+                isFoss = true,
+                isPreview = true,
+                commitCount = 99999,
+                versionName = "1.14.3",
+                repository = "dwicao/komikku-rust",
+            ),
+        )
+
+        result shouldBe GetApplicationRelease.Result.NewUpdate(releases.getLatest()!!)
+    }
+
+    @Test
+    fun `When fork release equals installed expect no update`() = runTest {
+        val releases = listOf(release("rust-v1.14.3"))
+        coEvery { releaseService.releaseNotes(any()) } returns releases
+
+        val result = getApplicationRelease.await(
+            GetApplicationRelease.Arguments(
+                isFoss = true,
+                isPreview = false,
+                commitCount = 0,
+                versionName = "1.14.3",
+                repository = "dwicao/komikku-rust",
+            ),
+        )
+
+        result shouldBe GetApplicationRelease.Result.NoNewUpdate
+    }
     // KMK <--
 }

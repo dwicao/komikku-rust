@@ -99,20 +99,17 @@ class AppUpdateChecker(
 
 val GITHUB_REPO: String by lazy { getGithubRepo() }
 
-fun getGithubRepo(peekIntoPreview: Boolean = false): String =
-    if (isPreviewBuildType || peekIntoPreview) {
-        "komikku-app/komikku-preview"
-    } else {
-        "komikku-app/komikku"
-    }
+// KMK -->
+// Fork builds track this repo's rust-v* releases on every channel; the
+// stable-style tag parsing in GetApplicationRelease handles them.
+fun getGithubRepo(peekIntoPreview: Boolean = false): String = "dwicao/komikku-rust"
+// KMK <--
 
 val RELEASE_TAG: String by lazy { getReleaseTag() }
 
+// KMK -->
 fun getReleaseTag(peekIntoPreview: Boolean = false): String =
-    if (isPreviewBuildType || peekIntoPreview) {
-        "r${BuildConfig.COMMIT_COUNT}"
-    } else {
-        "v${BuildConfig.VERSION_NAME}"
-    }
+    "rust-v${BuildConfig.VERSION_NAME}"
+// KMK <--
 
 val RELEASE_URL = "https://github.com/$GITHUB_REPO/releases/tag/$RELEASE_TAG"

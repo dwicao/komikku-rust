@@ -261,11 +261,13 @@ fun DownloadRangeDialog(
     // downloading read chapters too instead of silently skipping them.
     var onlyUnread by rememberSaveable { mutableStateOf(false) }
 
-    // Positions are 1-based indexes into the chapter list as shown.
+    // Chapter numbers as shown in the chapter list; 0 is allowed for
+    // 0-based sources. Matching itself is resilient — see domain
+    // resolveChaptersInRange.
     val from = fromText.trim().toIntOrNull()
     val to = toText.trim().toIntOrNull()
-    val rangeValid = from != null && to != null && from >= 1 && from <= to
-    val preview = if (from != null && to != null && from >= 1 && from <= to) {
+    val rangeValid = from != null && to != null && from >= 0 && from <= to
+    val preview = if (from != null && to != null && from >= 0 && from <= to) {
         previewProvider(from, to, onlyUnread)
     } else {
         null

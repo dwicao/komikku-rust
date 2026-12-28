@@ -129,7 +129,7 @@ import tachiyomi.domain.chapter.model.Chapter
 import tachiyomi.domain.chapter.model.ChapterUpdate
 import tachiyomi.domain.chapter.model.NoChaptersException
 import tachiyomi.domain.chapter.service.calculateChapterGap
-import tachiyomi.domain.chapter.service.filterByChapterPosition
+import tachiyomi.domain.chapter.service.resolveChaptersInRange
 import tachiyomi.domain.chapter.service.getChapterSort
 import tachiyomi.domain.library.service.LibraryPreferences
 import tachiyomi.domain.libraryUpdateError.interactor.DeleteLibraryUpdateErrors
@@ -1385,11 +1385,13 @@ class MangaScreenModel(
     }
 
     /**
-     * Resolves a download range against the chapter list as currently
-     * shown. Positions are 1-based indexes into that list, so they stay
-     * meaningful no matter how a source numbers its chapters (0-based,
-     * unparseable, duplicated, ...). Already-downloaded chapters inside
-     * the slice are always skipped, as are read chapters when
+     * Resolves a download range by chapter number against the full chapter
+     * list (not the filtered/shown one, so manga list filters can no longer
+     * silently drop range chapters). Number matching is resilient: stored
+     * numbers win, unparsed ones are re-parsed from the chapter name, and
+     * still-unparseable chapters are interpolated between numbered
+     * neighbors — see domain `resolveChaptersInRange`. Already-downloaded
+     * chapters in range are always skipped, as are read chapters when
      * [unreadOnly] is set; every exclusion is counted in the preview.
      * Preview and download share this resolver so the counts shown to
      * the user are exactly the chapters that get queued.
@@ -1399,29 +1401,47 @@ class MangaScreenModel(
         to: Int,
         unreadOnly: Boolean,
     ): Pair<List<Chapter>, DownloadRangePreview> {
-        val shownItems = filteredChapters.orEmpty()
-        val slicedItems = shownItems.filterByChapterPosition(from, to)
-        val eligibleItems = slicedItems.filter { item ->
+        val allItems = allChapters.orEmpty()
+        val resolution = resolveChaptersInRange(
+            chapters = allItems.map { it.chapter },
+            mangaTitle = manga?.title.orEmpty(),
+            from = from,
+            to = to,
+            unreadOnly = unreadOnly,
+        )
+        val itemByChapterId = allItems.associateBy { it.chapter.id }
+        val inRangeItems = resolution.inRange.mapNotNull { itemByChapterId[it.id] }
+        val eligibleItems = inRangeItems.filter { item ->
             item.downloadState == Download.State.NOT_DOWNLOADED &&
                 (!unreadOnly || !item.chapter.read)
+        }
+        // Range exclusions are silent data loss from the user's seat; log
+        // every skipped in-range chapter so future reports are diagnosable
+        // from logcat alone.
+        val eligibleIds = eligibleItems.map { it.chapter.id }.toSet()
+        inRangeItems.filter { it.chapter.id !in eligibleIds }.forEach { item ->
+            logcat(LogPriority.DEBUG) {
+                "download range excluded chapter '${item.chapter.name}' " +
+                    "(downloadState=${item.downloadState}, read=${item.chapter.read})"
+            }
         }
         val chapters = eligibleItems.map { it.chapter }
         val preview = DownloadRangePreview(
             count = chapters.size,
             firstChapterName = chapters.firstOrNull()?.name,
             lastChapterName = chapters.lastOrNull()?.name,
-            totalShownCount = shownItems.size,
-            alreadyDownloadedCount = slicedItems.count {
+            totalShownCount = allItems.size,
+            alreadyDownloadedCount = inRangeItems.count {
                 it.downloadState != Download.State.NOT_DOWNLOADED
             },
             readExcludedCount = if (unreadOnly) {
-                slicedItems.count {
+                inRangeItems.count {
                     it.downloadState == Download.State.NOT_DOWNLOADED && it.chapter.read
                 }
             } else {
                 0
             },
-            hiddenByFiltersCount = (allChapters.orEmpty().size - shownItems.size).coerceAtLeast(0),
+            hiddenByFiltersCount = 0,
         )
         return chapters to preview
     }
