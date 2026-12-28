@@ -35,7 +35,7 @@ class CategoryRepositoryImpl(
         val pairs = mangaIds.chunked(900).flatMap { chunk ->
             handler.awaitList {
                 categoriesQueries.getCategoriesByMangaIds(chunk) { id, name, order, flags, hidden, mangaId ->
-                    mangaId to Category(id, name, order, flags, hidden)
+                    mangaId to CategoryMapper.mapCategory(id, name, order, flags, hidden)
                 }
             }
         }
