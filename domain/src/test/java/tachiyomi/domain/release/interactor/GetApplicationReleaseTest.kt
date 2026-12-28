@@ -473,7 +473,7 @@ class GetApplicationReleaseTest {
         )
 
         val newest = releases.first { it.version == "rust-v1.14.3.6" }
-        result shouldBe GetApplicationRelease.Result.NewUpdate(newest)
+        result shouldBe GetApplicationRelease.Result.NewUpdate(listOf(newest).getLatest()!!)
     }
 
     @Test
@@ -516,7 +516,7 @@ class GetApplicationReleaseTest {
         )
 
         val newest = releases.first { it.version == "rust-v1.14.3.6" }
-        result shouldBe GetApplicationRelease.Result.NewUpdate(newest)
+        result shouldBe GetApplicationRelease.Result.NewUpdate(listOf(newest).getLatest()!!)
     }
 
     @Test
