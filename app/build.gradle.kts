@@ -31,7 +31,13 @@ android {
         applicationId = "app.komikku"
 
         versionCode = 84
-        versionName = "1.14.3"
+        // KMK -->
+        // Release CI passes the tag-derived version ("1.14.3.6" for tag
+        // rust-v1.14.3.6) so the in-app updater compares the installed
+        // build against the latest release accurately; dev builds keep
+        // the base version.
+        versionName = providers.environmentVariable("APP_VERSION_NAME").orNull ?: "1.14.3"
+        // KMK <--
 
         buildConfigField("String", "COMMIT_COUNT", "\"${getLatestCommitCount()}\"")
         buildConfigField("String", "COMMIT_SHA", "\"${getLatestCommitSha()}\"")

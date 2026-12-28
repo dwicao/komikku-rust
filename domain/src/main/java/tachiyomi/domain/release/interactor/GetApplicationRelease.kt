@@ -36,6 +36,17 @@ class GetApplicationRelease(
             return Result.NewUpdate(newerReleases.sortedByVersionDescending().getLatest()!!)
         }
 
+        // KMK -->
+        if (arguments.isForkRepository()) {
+            // Fork releases are a single track: jump straight to the
+            // newest. Stepping one version at a time (below) is
+            // upstream's stable-channel policy and stranded fork users
+            // on the oldest rust-v* release.
+            val newest = newerReleases.maxWith { a, b -> compareReleaseVersions(a.second, b.second) }.first
+            return Result.NewUpdate(listOf(newest).getLatest()!!)
+        }
+        // KMK <--
+
         val next = newerReleases.minWith { a, b -> compareReleaseVersions(a.second, b.second) }.first
         return Result.NewUpdate(listOf(next).getLatest()!!)
         // KMK <--

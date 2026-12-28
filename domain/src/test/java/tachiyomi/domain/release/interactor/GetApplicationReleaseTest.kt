@@ -451,6 +451,75 @@ class GetApplicationReleaseTest {
     }
 
     @Test
+    fun `When fork has multiple newer rust releases expect newest`() = runTest {
+        // Regression: non-peek await() used to return the SMALLEST newer
+        // release (one-at-a-time stepping), so fork builds were offered
+        // the oldest rust-v* release instead of the latest APK.
+        val releases = listOf(
+            release("rust-v1.14.3.6"),
+            release("rust-v1.14.3.2"),
+            release("rust-v1.14.3.5"),
+        )
+        coEvery { releaseService.releaseNotes(any()) } returns releases
+
+        val result = getApplicationRelease.await(
+            GetApplicationRelease.Arguments(
+                isFoss = true,
+                isPreview = false,
+                commitCount = 0,
+                versionName = "1.14.3",
+                repository = "dwicao/komikku-rust",
+            ),
+        )
+
+        val newest = releases.first { it.version == "rust-v1.14.3.6" }
+        result shouldBe GetApplicationRelease.Result.NewUpdate(newest)
+    }
+
+    @Test
+    fun `When fork installed is latest rust release expect no update`() = runTest {
+        val releases = listOf(
+            release("rust-v1.14.3.6"),
+            release("rust-v1.14.3.5"),
+        )
+        coEvery { releaseService.releaseNotes(any()) } returns releases
+
+        val result = getApplicationRelease.await(
+            GetApplicationRelease.Arguments(
+                isFoss = true,
+                isPreview = false,
+                commitCount = 0,
+                versionName = "1.14.3.6",
+                repository = "dwicao/komikku-rust",
+            ),
+        )
+
+        result shouldBe GetApplicationRelease.Result.NoNewUpdate
+    }
+
+    @Test
+    fun `When fork installed is older rust release expect newest`() = runTest {
+        val releases = listOf(
+            release("rust-v1.14.3.6"),
+            release("rust-v1.14.3.5"),
+        )
+        coEvery { releaseService.releaseNotes(any()) } returns releases
+
+        val result = getApplicationRelease.await(
+            GetApplicationRelease.Arguments(
+                isFoss = true,
+                isPreview = false,
+                commitCount = 0,
+                versionName = "1.14.3.5",
+                repository = "dwicao/komikku-rust",
+            ),
+        )
+
+        val newest = releases.first { it.version == "rust-v1.14.3.6" }
+        result shouldBe GetApplicationRelease.Result.NewUpdate(newest)
+    }
+
+    @Test
     fun `When fork release equals installed expect no update`() = runTest {
         val releases = listOf(release("rust-v1.14.3"))
         coEvery { releaseService.releaseNotes(any()) } returns releases
