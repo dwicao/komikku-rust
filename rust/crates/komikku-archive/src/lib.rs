@@ -1001,7 +1001,7 @@ pub fn optimize_cbz(
         }
         let mut final_name = entry.name.clone();
         let mut processed = false;
-        if entry.uncompressed_size <= OPTIMIZE_MAX_ENTRY_BYTES {
+        if u64::from(entry.uncompressed_size) <= OPTIMIZE_MAX_ENTRY_BYTES {
             if let Ok(raw) = std::fs::read(&work_file) {
                 if let Some(optimized) = komikku_image::process_image_bytes(&raw, &process_options) {
                     if let Some(info) = komikku_image::probe_bytes(&optimized) {
