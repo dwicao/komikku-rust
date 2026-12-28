@@ -683,9 +683,12 @@ mod tests {
     #[test]
     fn typo_query_keeps_fuzzy_match_outside_rarest_bucket() {
         // Regression: the old rarest-trigram-bucket shortcut dropped
-        // "Leveling" for query "xleing" — the rarest *present* query
-        // trigram was "ein" (Stein), while the fuzzy-equal entry only
-        // shares the commoner "ing". Candidates must union buckets.
+        // "Leveling" for query "leing" — "leing" IS a fuzzy subsequence
+        // match for "leveling", but the rarest *present* query trigram
+        // is "ein" (only in "Stein"), while Leveling shares only the
+        // commoner "ing". Restricting candidates to the rarest bucket
+        // excluded Leveling before scoring. Candidates must union
+        // buckets and let scoring decide.
         let mut index = LibraryIndex::new();
         let mut leveling = sample_entry(1);
         leveling.title = "Leveling".to_string();
@@ -694,7 +697,7 @@ mod tests {
         let mut gintama = sample_entry(3);
         gintama.title = "Gintama".to_string();
         index.replace_all(vec![leveling, stein, gintama]);
-        let hits = index.search("xleing", 0, false, -1, -1, 0);
+        let hits = index.search("leing", 0, false, -1, -1, 0);
         assert_eq!(hits, vec![1]);
     }
 
