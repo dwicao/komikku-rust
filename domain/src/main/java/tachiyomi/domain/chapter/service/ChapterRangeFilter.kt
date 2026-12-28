@@ -73,10 +73,11 @@ fun resolveChaptersInRange(
     val (selected, usedFallback) = if (parseableCount * 2 < chapters.size) {
         chapters.filterByChapterPosition(from, to) to true
     } else {
-        interpolateUnparseable(chapters, effective)
-            .filterIndexed { index, effNumber ->
-                effNumber != null && effNumber >= from && effNumber < to.toDouble() + 1.0
-            } to false
+        val filled = interpolateUnparseable(chapters, effective)
+        chapters.filterIndexed { index, _ ->
+            val effNumber = filled[index]
+            effNumber != null && effNumber >= from && effNumber < to.toDouble() + 1.0
+        } to false
     }
 
     val afterReadFilter = if (unreadOnly) {
