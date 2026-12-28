@@ -206,7 +206,7 @@ internal class ArchivePageLoader(
         if (reader.encrypted || !RustDownloader.isAvailable) return null
         return try {
             tmpDir.mkdirs()
-            val dest = File(tmpDir, "rust_${index}.bin")
+            val dest = File(tmpDir, "rust_$index.bin")
             if (RustDownloader.extractStoredEntry(archive.absolutePath, entryName, dest.absolutePath)) {
                 dest
             } else {

@@ -314,7 +314,6 @@ class SyncManager(
         localChapters: List<Chapters>,
         localCategories: List<Long>,
     ): Boolean {
-
         if (areChaptersDifferent(localChapters, remoteManga.chapters)) {
             return true
         }
