@@ -183,7 +183,6 @@ private class SingleListItemNode(list: ASTNode, item: ASTNode) : ASTNode {
 // KMK <--
 
 @Composable
-@ReadOnlyComposable
 private fun getMarkdownColors(): MarkdownColors {
     // KMK -->
     // Remembered per color scheme: this ran (allocating a fresh
@@ -210,7 +209,6 @@ fun getMarkdownLinkStyle() = MaterialTheme.typography.bodyMedium.copy(
 )
 
 @Composable
-@ReadOnlyComposable
 private fun getMarkdownTypography(): MarkdownTypography {
     // KMK -->
     // Remembered per typography (was rebuilt on every composition of
@@ -331,7 +329,6 @@ private val markdownComponents = markdownComponents(
 )
 
 @Composable
-@ReadOnlyComposable
 private fun getMarkdownInlineContent(): DefaultMarkdownInlineContent {
     // KMK -->
     // Remembered per font size (only the placeholder depends on it;
