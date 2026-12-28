@@ -56,6 +56,11 @@ jobs:
           # Final release builds use full LTO (workspace default for push
           # CI is thin LTO to keep intermediate builds affordable).
           CARGO_PROFILE_RELEASE_LTO: fat
+          # Releases build from the committed Cargo.lock only. The lockfile
+          # is refreshed by push CI (artifact download + commit on master)
+          # before tagging; a stale lock fails here instead of silently
+          # resolving new dependency versions into a tagged release.
+          CARGO_LOCKED: "1"
           # Fork releases target Samsung DeX only: one ABI instead of four.
           RUST_ABIS: arm64-v8a
         run: bash .github/scripts/build-rust-android.sh
@@ -104,6 +109,13 @@ jobs:
           }
           fetch_raw || fetch_gitiles
           test -s testkey.pk8 && test -s testkey.x509.pem
+          # Pin the well-known AOSP testkey files (verified 2026-12-28
+          # against both aosp-mirror/platform_build@main and
+          # android.googlesource.com/platform/build@main — identical
+          # hashes from both sources). A mismatch fails the release
+          # instead of signing with unexpected key material.
+          echo "495675d32e89a149d5abe191f4e9c0e218b9068714e9b53a7c91e164a0741a23  testkey.pk8" | sha256sum -c -
+          echo "a4384ba815b9499a5ce349b4e33c1755278873fe2eac150a068823f526e6dbde  testkey.x509.pem" | sha256sum -c -
           openssl x509 -in testkey.x509.pem -noout -subject -issuer
           ls -lh testkey.pk8 testkey.x509.pem
 

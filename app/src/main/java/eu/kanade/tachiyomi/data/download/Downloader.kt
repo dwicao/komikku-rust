@@ -619,6 +619,10 @@ class Downloader(
             // KMK -->
             // Terminal ack: evict the finished in-memory snapshot.
             RustDownloader.pollProgress(manifestFile.absolutePath, ack = true)
+            // The manifest (page URLs/headers) and the fallback progress
+            // file are one-shot per chapter: never leave them in cacheDir.
+            manifestFile.delete()
+            progressFile.delete()
             // KMK <--
         }
         val result = try {

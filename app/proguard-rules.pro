@@ -332,7 +332,7 @@
 # KMK -->
 # The Rust download engine (rust/komikku-downloader) is reached through these
 # JNI methods; keep the bridge class intact so native lookup cannot break
--keepclassmembers class eu.kanade.tachiyomi.data.download.RustDownloader {
+-keepclasseswithmembernames class eu.kanade.tachiyomi.data.download.RustDownloader {
     <methods>;
 }
 # KMK <--
@@ -341,13 +341,7 @@
 # JNI bridges into libkomikku_downloader.so: R8 must not strip or rename the
 # native methods (the .so exports symbols mangled from these exact names).
 # -dontobfuscate already preserves names; these keeps prevent shrinking.
--keepclassmembers class tachiyomi.domain.chapter.service.RustChapterRecognition {
-    <methods>;
-}
--keepclassmembers class eu.kanade.tachiyomi.data.coil.RustPageFetcher {
-    <methods>;
-}
--keepclassmembers class eu.kanade.tachiyomi.data.coil.RustPageFetcher$Factory {
+-keepclasseswithmembernames class tachiyomi.domain.chapter.service.RustChapterRecognition {
     <methods>;
 }
 # KMK <--

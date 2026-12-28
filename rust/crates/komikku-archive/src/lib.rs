@@ -1111,6 +1111,14 @@ pub fn optimize_cbz(
         planned.push((final_name, source.unwrap()));
     }
 
+    // Nothing was actually optimized (e.g. an all-JPEG chapter with
+    // cropping off): do not rewrite, fsync, or re-verify the archive at
+    // all. The original file stays byte-identical with its mtime intact.
+    if report.processed == 0 {
+        report.bytes_after = bytes_before;
+        return Ok(report);
+    }
+
     // De-collide final names created by extension changes.
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (name, _) in planned.iter_mut() {
@@ -1766,6 +1774,7 @@ mod tests {
         let report = optimize_cbz(&cbz, &options, &token()).expect("optimize");
         assert_eq!(report.processed, 0, "uncropped JPEG must not be re-encoded");
         assert_eq!(report.skipped, 2);
+        assert_eq!(report.bytes_after, report.bytes_before, "unchanged archive must not be rewritten");
 
         let entries = list_cbz(&cbz).expect("list");
         assert!(entries.iter().any(|e| e.name == "000.jpg"));

@@ -382,18 +382,36 @@ object ImageUtil {
      * Algorithm for determining what background to accompany a comic/manga page
      */
     fun chooseBackground(context: Context, imageSource: BufferedSource): Drawable {
+        // KMK -->
+        // Only 8 border pixels are sampled below, so decode at a reduced
+        // target size instead of full resolution (a 4000px page into a
+        // ~512px bitmap): the sampled fractions scale with the bitmap.
+        // At scale 1 (small pages) behavior is identical to before.
+        var sampleSize = 1
+        var sourceWidth = 0
+        var sourceHeight = 0
         val decoder = ImageDecoder.newInstance(imageSource.inputStream())
-        val image = decoder?.decode()
+        val image = decoder?.decode { imageDecoder, info, _ ->
+            sourceWidth = info.size.width
+            sourceHeight = info.size.height
+            sampleSize = maxOf(1, maxOf(sourceWidth, sourceHeight) / 512)
+            imageDecoder.setTargetSampleSize(sampleSize)
+        }
         decoder?.recycle()
+        // KMK <--
 
         val whiteColor = Color.WHITE
         if (image == null) return whiteColor.toDrawable()
-        if (image.width < 50 || image.height < 50) {
+        // KMK -->
+        if (sourceWidth < 50 || sourceHeight < 50) {
+            // KMK <--
             return whiteColor.toDrawable()
         }
 
-        val top = 5
-        val bot = image.height - 5
+        // KMK -->
+        val top = maxOf(0, 5 / sampleSize)
+        val bot = image.height - 1 - maxOf(0, 4 / sampleSize)
+        // KMK <--
         val left = (image.width * 0.0275).toInt()
         val right = image.width - left
         val midX = image.width / 2

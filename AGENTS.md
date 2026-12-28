@@ -64,17 +64,13 @@ Every Komikku addition or modification to existing code **must** be wrapped:
 
 ### Formatting & build verification
 
-**“Build passes” is not enough.** After Kotlin/XML edits, run **in this order** before marking work complete:
+<!-- KMK -->
+**Fork policy — zero local builds (Samsung DeX):** compilation on the maintainer's DeX setup is heavy and unreliable, so **never** run `./gradlew` (any task), `cargo build/check/test/clippy/fmt/ndk`, or `rustc` locally, and don't install SDK/NDK toolchains. Verification is **100% GitHub Actions CI**: push CI fast-fails on `spotlessCheck` + `cargo fmt --check` before the NDK build, then runs Rust tests, `assemblePreview`, unit tests and SQLDelight verification. Allowed locally: reading/editing files, lightweight inspection (`rg`/`grep`/`cat`), `git`, and `gh`.
+<!-- KMK -->
 
-```bash
-./gradlew spotlessApply    # fix formatting
-./gradlew spotlessCheck    # must pass (CI gate)
-./gradlew assembleDebug    # or :app:compileDebugKotlin for a faster compile-only check
-```
-
-- **Do not** skip `spotlessCheck`. If it fails, run `spotlessApply` and re-run `spotlessCheck`.
-- Use `compileDebugKotlin` instead of `assembleDebug` only if the user asked for a quick compile check — Spotless still applies.
+- **Do not** skip `spotlessCheck`. If CI fails it, fix formatting by hand from the CI log (there is no local `spotlessApply` in this fork's workflow) and re-push.
 - Spotless + ktlint config: `gradle/build-logic/src/main/kotlin/PluginSpotless.kt`, applied by each module's `alias(mihonx.plugins.spotless)` (trim trailing whitespace, end with newline; translations included, so a locale file Weblate writes without a final newline fails `spotlessCheck` until one is added). The build logic's own files follow `gradle/build-logic/build.gradle.kts`.
+- The Rust engine lives in `rust/` (7 crates, built only by CI via `.github/scripts/build-rust-android.sh`); see `docs/rust-architecture.md` for the crate/FFI map. Never build it locally.
 
 ---
 
@@ -179,26 +175,26 @@ Gradle `-P` flags (`gradle/build-logic/src/main/kotlin/mihon/gradle/BuildConfig.
 | `disable-code-shrink` | Skip R8 minification |
 | `include-dependency-info` | Dependency metadata in APK |
 
+<!-- KMK -->
+On this fork the commands below run **in CI only** (zero local builds on DeX — see "Formatting & build verification" above). They are listed as the reference for what CI executes:
+
 ```bash
-./gradlew spotlessApply                    # format
-./gradlew spotlessCheck                    # CI gate
-./gradlew :app:compileDebugKotlin          # compile-only check
-./gradlew assembleDebug                    # debug APK
-./gradlew assemblePreview                  # preview (beta) APK, CI equivalent
-./gradlew assemblePreview -Pinclude-telemetry -Penable-updater  # full CI build
-./gradlew assembleRelease                  # release APK
+./gradlew spotlessCheck                    # CI gate (fast-fail, first)
+./gradlew assemblePreview -Penable-updater -Pkmk-arm64-only  # push-CI build (foss-arm64-v8a only)
+./gradlew assembleFoss -Penable-updater -Pkmk-arm64-only      # release build (rust-v* tags)
 ./gradlew testDebugUnitTest                # CI unit tests
-./gradlew test                             # all unit tests
-./gradlew installDebug                     # install to device/emulator
-./gradlew :data:generateSqlDelightInterface  # after .sq / .sqm changes
+./gradlew verifySqlDelightMigration        # CI SQLDelight gate
+cargo test --manifest-path rust/Cargo.toml # CI Rust host tests
 ```
+<!-- KMK -->
 
 **Workflows** (`.github/workflows/`):
-- `build_pull_request.yml` – PR validation: dependency review → wrapper validation → `spotlessCheck` → `assemblePreview` → `testDebugUnitTest` → APK signing (authorized forks)
-- `build_push.yml` – push to `master`: full build + signing
-- `build_release.yml` – release builds from `v*` tags
-- `build_preview.yml` – manual preview builder
-- `build_benchmark.yml` – manual benchmark builder
+<!-- KMK -->
+- `build_push.yml` – push to `master`: the fork's CI gate. Fast-fail order: `spotlessCheck` + `cargo fmt --check` first, then Rust `.so` build (arm64-v8a), host `cargo test`, `assemblePreview`, unit tests, SQLDelight verify; clippy only when `rust/**` changed (non-blocking)
+- `rust_release.yml` – `rust-v*` tags: full-LTO Rust release (`--locked`), FOSS APK signed with the AOSP test key, GitHub Release publishing
+- `build_preview.yml`, `build_dispatch_preview.yml`, `build_benchmark.yml` – manual dispatch builders
+- `build_pull_request.yml`, `build_release.yml`, `codeberg_mirror.yml`, `pr_triage.yml`, `pr_label.yml`, `update_website.yml` – neutralized to `workflow_dispatch` only on this fork (upstream automation that needs secrets/bots this fork doesn't have; re-enabling is a deliberate manual change)
+<!-- KMK -->
 
 ---
 
@@ -206,7 +202,9 @@ Gradle `-P` flags (`gradle/build-logic/src/main/kotlin/mihon/gradle/BuildConfig.
 
 - **Framework:** JUnit (Jupiter) + Kotest assertions + MockK
 - **Locations:** `domain/src/test/`, `app/src/test/` (e.g. `MigratorTest.kt`). No broad UI test suite — focus on domain and critical logic.
-- **Single class:** `./gradlew :domain:testDebugUnitTest --tests "*.ClassName"`
+<!-- KMK -->
+- **Single class:** `./gradlew :domain:testDebugUnitTest --tests "*.ClassName"` (CI-only on this fork)
+<!-- KMK -->
 
 ---
 
@@ -218,6 +216,10 @@ Gradle `-P` flags (`gradle/build-logic/src/main/kotlin/mihon/gradle/BuildConfig.
 - `app/src/main/java/eu/kanade/domain/DomainModule.kt` – domain interactors
 - `gradle/build-logic/src/main/kotlin/mihon/gradle/BuildConfig.kt` – flags; `gradle/mihon.versions.toml` – SDK, NDK and Java versions
 - `app/build.gradle.kts`, `settings.gradle.kts`
+<!-- KMK -->
+- `rust/` – Rust workspace (non-UI engine, CI-built into `libkomikku_downloader.so`); `docs/rust-architecture.md` – crate/FFI map and on-device checklist
+- `.github/scripts/build-rust-android.sh` – the only Rust build entry point (CI)
+<!-- KMK -->
 - `CONTRIBUTING.md` – prerequisites and contribution process
 
 ---

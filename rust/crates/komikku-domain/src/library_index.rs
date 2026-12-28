@@ -15,7 +15,7 @@
 //! library-flow emission cadence, not per keystroke.
 
 use crate::binary::{Reader, Writer};
-use crate::{fuzzy_score, natural_cmp, normalize_title};
+use crate::{fuzzy_score_normalized, natural_cmp, normalize_title};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
@@ -64,11 +64,17 @@ struct IndexedEntry {
     entry: LibraryEntry,
     title_norm: String,
     search_text: String,
+    /// Bounded normalized text (title/aliases/author/artist/genres/
+    /// source, no long descriptions) used for trigram indexing and
+    /// fuzzy scoring: built once at index time so searches never
+    /// re-normalize or collect chars over full descriptions per
+    /// candidate. Description substring search still uses search_text.
+    fuzzy_text: String,
 }
 
 pub struct LibraryIndex {
     entries: HashMap<i64, IndexedEntry>,
-    trigrams: HashMap<String, Vec<i64>>,
+    trigrams: HashMap<[char; 3], Vec<i64>>,
 }
 
 impl Default for LibraryIndex {
@@ -109,7 +115,7 @@ impl LibraryIndex {
                 self.remove_trigrams(&old);
             }
             let indexed = index_entry(entry);
-            for trigram in trigrams_of(&indexed.search_text) {
+            for trigram in trigrams_of(&indexed.fuzzy_text) {
                 self.trigrams.entry(trigram).or_default().push(indexed.entry.id);
             }
             self.entries.insert(indexed.entry.id, indexed);
@@ -125,7 +131,7 @@ impl LibraryIndex {
     }
 
     fn remove_trigrams(&mut self, indexed: &IndexedEntry) {
-        for trigram in trigrams_of(&indexed.search_text) {
+        for trigram in trigrams_of(&indexed.fuzzy_text) {
             if let Some(bucket) = self.trigrams.get_mut(&trigram) {
                 bucket.retain(|candidate| *candidate != indexed.entry.id);
                 if bucket.is_empty() {
@@ -182,7 +188,7 @@ impl LibraryIndex {
         let candidates: Vec<i64> = if words.is_empty() {
             self.entries.keys().copied().collect()
         } else {
-            match self.rarest_trigram_bucket(&words) {
+            match self.trigram_candidates(&words) {
                 Some(bucket) => bucket,
                 None => self.entries.keys().copied().collect(),
             }
@@ -253,23 +259,34 @@ impl LibraryIndex {
         scored.into_iter().map(|(id, _, _)| id).collect()
     }
 
-    fn rarest_trigram_bucket(&self, words: &[String]) -> Option<Vec<i64>> {
-        let mut rarest: Option<&Vec<i64>> = None;
+    /// Union of the buckets of every trigram of every query word.
+    ///
+    /// The previous rarest-bucket shortcut could drop true fuzzy
+    /// matches: with a typo like "xleing" for "leveling", the rarest
+    /// *present* query trigram may be "ein" (some other entry), and the
+    /// fuzzy-equal entry shares only the commoner "ing" — restricting
+    /// candidates to the rarest bucket excluded it before scoring.
+    /// Unioning all buckets keeps a superset of plausible matches
+    /// (bounded by the library size) and lets exact scoring decide.
+    fn trigram_candidates(&self, words: &[String]) -> Option<Vec<i64>> {
+        let mut seen: HashSet<i64> = HashSet::new();
+        let mut out: Vec<i64> = Vec::new();
         for word in words {
-            let chars: Vec<char> = word.chars().collect();
-            if chars.len() < 3 {
-                continue;
-            }
-            for window in chars.windows(3) {
-                let trigram: String = window.iter().collect();
+            for trigram in trigrams_of(word) {
                 if let Some(bucket) = self.trigrams.get(&trigram) {
-                    if rarest.map(|current| bucket.len() < current.len()).unwrap_or(true) {
-                        rarest = Some(bucket);
+                    for id in bucket {
+                        if seen.insert(*id) {
+                            out.push(*id);
+                        }
                     }
                 }
             }
         }
-        rarest.cloned()
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
     }
 }
 
@@ -284,6 +301,19 @@ fn index_entry(entry: LibraryEntry) -> IndexedEntry {
     for genre in &entry.genres {
         parts.push(normalize_title(genre));
     }
+    // fuzzy_text = the same normalized parts minus the description,
+    // hard-capped so trigram indexing and fuzzy scoring stay cheap no
+    // matter how long a synopsis is. Substring search still scans the
+    // full search_text (which keeps the description).
+    let fuzzy_text: String = parts
+        .iter()
+        .filter(|part| !part.is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(512)
+        .collect();
     parts.push(normalize_title(&entry.description));
     parts.push(normalize_title(&entry.source_name));
     let search_text = parts
@@ -295,15 +325,17 @@ fn index_entry(entry: LibraryEntry) -> IndexedEntry {
         entry,
         title_norm,
         search_text,
+        fuzzy_text,
     }
 }
 
-fn trigrams_of(text: &str) -> HashSet<String> {
+fn trigrams_of(text: &str) -> HashSet<[char; 3]> {
+    // Compact packed keys instead of a heap String per trigram.
     let chars: Vec<char> = text.chars().collect();
     let mut set = HashSet::new();
     if chars.len() >= 3 {
         for window in chars.windows(3) {
-            set.insert(window.iter().collect::<String>());
+            set.insert([window[0], window[1], window[2]]);
         }
     }
     set
@@ -316,7 +348,9 @@ fn word_score(word: &str, indexed: &IndexedEntry) -> Option<i64> {
     if let Some(pos) = indexed.search_text.find(word) {
         return Some(5_000 - pos as i64);
     }
-    fuzzy_score(word, &indexed.search_text).map(|score| score as i64)
+    // Fuzzy over the bounded pre-normalized text only: no re-normalize
+    // and no Vec<char> over a full multi-KB description per candidate.
+    fuzzy_score_normalized(word, &indexed.fuzzy_text).map(|score| score as i64)
 }
 
 /// Process-wide shared index guarded by the downloader's FFI layer.
@@ -644,6 +678,24 @@ mod tests {
         let uncategorized = index.search("", 0, false, CATEGORY_UNCATEGORIZED, -1, 0);
         assert_eq!(uncategorized.len(), 2, "{uncategorized:?}");
         assert!(uncategorized.contains(&1) && uncategorized.contains(&3));
+    }
+
+    #[test]
+    fn typo_query_keeps_fuzzy_match_outside_rarest_bucket() {
+        // Regression: the old rarest-trigram-bucket shortcut dropped
+        // "Leveling" for query "xleing" — the rarest *present* query
+        // trigram was "ein" (Stein), while the fuzzy-equal entry only
+        // shares the commoner "ing". Candidates must union buckets.
+        let mut index = LibraryIndex::new();
+        let mut leveling = sample_entry(1);
+        leveling.title = "Leveling".to_string();
+        let mut stein = sample_entry(2);
+        stein.title = "Stein".to_string();
+        let mut gintama = sample_entry(3);
+        gintama.title = "Gintama".to_string();
+        index.replace_all(vec![leveling, stein, gintama]);
+        let hits = index.search("xleing", 0, false, -1, -1, 0);
+        assert_eq!(hits, vec![1]);
     }
 
     #[test]

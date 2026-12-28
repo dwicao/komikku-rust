@@ -19,13 +19,19 @@ import eu.kanade.tachiyomi.data.download.RustDownloader
  * the current call site passes defaults and lets Kotlin apply its
  * display filters itself exactly as before.
  *
- * The snapshot is binary-encoded once per library change (fingerprint
- * check), never per keystroke or per item across JNI.
+ * The first sync uploads a full binary snapshot; later library changes
+ * are diffed by per-item hash and sent as incremental upserts/deletes,
+ * never per keystroke or per item across JNI.
  */
 object RustLibraryIndex {
 
+    // KMK -->
+    // Per-manga hash of everything encodeEntries writes; diffing this
+    // against the previous snapshot yields the incremental upsert/delete
+    // sets for nativeLibIndexUpsert/Delete.
     @Volatile
-    private var lastFingerprint: Long = 0L
+    private var lastItemHashes: Map<Long, Long> = emptyMap()
+    // KMK <--
 
     @Volatile
     private var synced: Boolean = false
@@ -39,13 +45,26 @@ object RustLibraryIndex {
         if (!RustDownloader.isAvailable || items.isEmpty()) return null
         if (!exclusionsSupported(query)) return null
         return try {
-            val fingerprint = computeFingerprint(items)
-            if (!synced || fingerprint != lastFingerprint) {
-                val payload = encodeEntries(items)
-                if (!RustDownloader.libIndexSync(payload)) return null
-                lastFingerprint = fingerprint
+            // KMK -->
+            val currentHashes = items.associate { it.id to perItemHash(it) }
+            if (!synced) {
+                if (!RustDownloader.libIndexSync(encodeEntries(items))) return null
+                lastItemHashes = currentHashes
                 synced = true
+            } else if (currentHashes != lastItemHashes) {
+                val upserts = items.filter { lastItemHashes[it.id] != currentHashes[it.id] }
+                val deletions = lastItemHashes.keys.filter { it !in currentHashes }
+                if (upserts.isNotEmpty() && !RustDownloader.libIndexUpsert(encodeEntries(upserts))) {
+                    synced = false
+                    return null
+                }
+                if (deletions.isNotEmpty() && !RustDownloader.libIndexDelete(encodeIds(deletions))) {
+                    synced = false
+                    return null
+                }
+                lastItemHashes = currentHashes
             }
+            // KMK <--
             val request = RustDownloader.BinaryWriter()
                 .string(query)
                 .u8(0) // sort by relevance; Kotlin re-sorts for display anyway
@@ -60,22 +79,42 @@ object RustLibraryIndex {
         }
     }
 
-    private fun computeFingerprint(items: List<LibraryItem>): Long {
-        var hash = items.size.toLong()
-        for (item in items) {
-            val manga = item.libraryManga
-            var entry = item.id * 31 + manga.unreadCount
-            entry = entry * 31 + manga.readCount
-            entry = entry * 31 + manga.lastRead
-            entry = entry * 31 + manga.latestUpload
-            entry = entry * 31 + manga.manga.title.hashCode()
-            entry = entry * 31 + manga.categories.hashCode()
-            entry = entry * 31 + item.downloadCount
-            entry = entry * 31 + manga.bookmarkCount
-            hash = hash * 31 + entry
-        }
-        return hash
+    // KMK -->
+    /**
+     * Hash over every field [encodeEntries] writes for this item, so a
+     * change in any of them is detected for incremental sync.
+     */
+    private fun perItemHash(item: LibraryItem): Long {
+        val libraryManga = item.libraryManga
+        val manga = libraryManga.manga
+        var entry = item.id * 31 + manga.source
+        entry = entry * 31 + libraryManga.unreadCount
+        entry = entry * 31 + libraryManga.readCount
+        entry = entry * 31 + libraryManga.lastRead
+        entry = entry * 31 + libraryManga.latestUpload
+        entry = entry * 31 + manga.status
+        entry = entry * 31 + if (manga.favorite) 1 else 0
+        entry = entry * 31 + libraryManga.categories.hashCode()
+        entry = entry * 31 + item.downloadCount
+        entry = entry * 31 + libraryManga.bookmarkCount
+        entry = entry * 31 + manga.title.hashCode()
+        entry = entry * 31 + manga.author.hashCode()
+        entry = entry * 31 + manga.artist.hashCode()
+        entry = entry * 31 + manga.description.hashCode()
+        entry = entry * 31 + (item.source?.name.orEmpty()).hashCode()
+        entry = entry * 31 + manga.genre.hashCode()
+        return entry
     }
+
+    private fun encodeIds(ids: List<Long>): ByteArray {
+        val writer = RustDownloader.BinaryWriter()
+        writer.u32(ids.size)
+        for (id in ids) {
+            writer.i64(id)
+        }
+        return writer.toByteArray()
+    }
+    // KMK <--
 
     private fun encodeEntries(items: List<LibraryItem>): ByteArray {
         val writer = RustDownloader.BinaryWriter()

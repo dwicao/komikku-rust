@@ -348,12 +348,18 @@ class PagerPageHolder(
     }
 
     private fun decodeImage(imageSource: BufferedSource): Bitmap? {
-        return try {
-            ImageDecoder.newInstance(imageSource.inputStream())?.decode()
+        // KMK -->
+        var decoder: ImageDecoder? = null
+        try {
+            decoder = ImageDecoder.newInstance(imageSource.inputStream())
+            return decoder?.decode()
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e) { "Cannot decode image" }
-            null
+            return null
+        } finally {
+            decoder?.recycle()
         }
+        // KMK <--
     }
 
     private fun calculateCenterMargin(height: Int, height2: Int): Int {

@@ -40,7 +40,10 @@ class ChapterCache(
 ) {
 
     // --> EH
-    private val scope = CoroutineScope(Job() + Dispatchers.Main)
+    // KMK -->
+    // DiskLruCache (re)opens happen here: IO, never the Main dispatcher.
+    private val scope = CoroutineScope(Job() + Dispatchers.IO)
+    // KMK <--
 
     /** Cache class used for cache management.  */
     private var diskCache = setupDiskCache(readerPreferences.cacheSize.get().toLong())
@@ -127,7 +130,7 @@ class ChapterCache(
                 it.flush()
             }
 
-            diskCache.flush()
+            // KMK: no diskCache.flush() before commit (journal sync per page write)
             editor.commit()
             editor.abortUnlessCommitted()
         } catch (e: Exception) {
@@ -184,7 +187,7 @@ class ChapterCache(
             // Get OutputStream and write image with Okio.
             response.body.source().saveTo(editor.newOutputStream(0))
 
-            diskCache.flush()
+            // KMK: no diskCache.flush() before commit (journal sync per page write)
             editor.commit()
         } finally {
             response.body.close()
@@ -210,7 +213,7 @@ class ChapterCache(
                     input.copyTo(output)
                 }
             }
-            diskCache.flush()
+            // KMK: no diskCache.flush() before commit (journal sync per page write)
             editor.commit()
             return true
         } finally {

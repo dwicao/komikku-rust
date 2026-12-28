@@ -39,10 +39,15 @@ jobs:
     # KMK <--
 
     steps:
+      # KMK -->
+      # Fast-fail order: cheap lint/format gates run before the expensive
+      # NDK build so style errors never burn a full CI run. fetch-depth 1
+      # keeps checkout fast; the clippy gate below fetches the push's
+      # "before" commit explicitly when needed.
       - name: Clone repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Set up JDK
         uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
@@ -50,14 +55,18 @@ jobs:
           java-version-file: .github/.java-version
           distribution: temurin
 
-      # KMK -->
+      - name: Set up gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+
+      - name: Check code format
+        run: ./gradlew spotlessCheck
+
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
       - name: Add Android Rust targets
         run: rustup target add aarch64-linux-android
 
-      # KMK -->
       - name: Add Rust lint components
         run: rustup component add rustfmt clippy
 
@@ -65,7 +74,45 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "rust -> target"
-      # KMK <--
+
+      # Runs first (seconds) so formatting diffs surface immediately in
+      # the log/annotations instead of after a full NDK build. Still
+      # non-blocking until the workspace has had a full formatter pass:
+      # style alone must not mask real compile/test failures, and the
+      # zero-local-build fork cannot run `cargo fmt` to clean up eagerly.
+      # The push job's lockfile artifact (below) refreshes Cargo.lock.
+      - name: Check Rust formatting (non-blocking)
+        continue-on-error: true
+        run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+
+      # Clippy only earns its minutes when rust/** actually changed in
+      # this push; it stays non-blocking (lint style must not mask real
+      # compile/test failures), but Kotlin-only pushes skip it entirely.
+      - name: Detect Rust changes
+        id: rustchanges
+        run: |
+          if [ "${{ github.event_name }}" != "push" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BEFORE="${{ github.event.before }}"
+          if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git fetch --depth=1 origin "$BEFORE" >/dev/null 2>&1 \
+             && git diff --name-only "$BEFORE" "${{ github.sha }}" | grep -q '^rust/'; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only "$BEFORE" "${{ github.sha }}" >/dev/null 2>&1; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run clippy (non-blocking)
+        if: steps.rustchanges.outputs.changed == 'true'
+        continue-on-error: true
+        run: cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 
       - name: Build Rust downloader (.so for Android ABIs)
         env:
@@ -75,21 +122,6 @@ jobs:
 
       - name: Test Rust workspace (host)
         run: cargo test --manifest-path rust/Cargo.toml
-
-      # Non-blocking until the workspace has had a full formatter pass in
-      # CI (Phase 7); failures here are visible in the log but must not
-      # turn the build red over style alone.
-      - name: Check Rust formatting (non-blocking)
-        continue-on-error: true
-        run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
-
-      # KMK -->
-      # Visible-but-non-blocking like fmt: the mega-commit strategy must
-      # not burn a full CI run on lint style alone during this push.
-      - name: Run clippy (non-blocking)
-        continue-on-error: true
-        run: cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
-      # KMK <--
 
       - name: Upload Rust lockfile
         if: always()
@@ -119,12 +151,6 @@ jobs:
           contents: ${{ secrets.GOOGLE_CLIENT_SECRETS_JSON }}
           write-mode: overwrite
       # KMK <--
-
-      - name: Set up gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
-
-      - name: Check code format
-        run: ./gradlew spotlessCheck
 
       - name: Build app
         # KMK -->

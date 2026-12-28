@@ -75,10 +75,10 @@ native failure:
   truncated archive errors the page instead of showing corrupt bytes.
 - **Online reader**: Rust fetch is opt-in (pref `rustOnlineReaderFetch`,
   default **off**) and excludes EH-based sources and active data-saver
-  URL rewrites. The opt-in Coil `RustPageFetcher` declines every request
-  that did not set the `rustPageFetch` extra, so extension interceptors
-  that mutate image bytes (descramblers, custom auth) keep the OkHttp
-  fetcher. Headers forwarded to Rust are the **final per-page headers
+  URL rewrites. (The former opt-in Coil `RustPageFetcher` was removed
+  as dead code: nothing ever set its extra, so extension interceptors
+  that mutate image bytes — descramblers, custom auth — always kept
+  the OkHttp fetcher.) Headers forwarded to Rust are the **final per-page headers
   of the source's `imageRequest()`** (via `HttpSource.imageRequestHeaders`,
   GET requests only — anything else keeps OkHttp) plus CookieManager
   cookies when the request carries none; WebView/Cloudflare solving
@@ -127,10 +127,13 @@ intentionally kept (no `panic = "abort"`) so `catch_unwind` protects the
 JVM. Per-package overrides live in the **root** workspace manifest as
 `[profile.release.package.<name>]` (the only place Cargo honors them):
 hot crates (`komikku-image`, `komikku-archive`, `komikku-domain`,
-`crc32fast`) stay at `opt-level = 3`; cold glue (`komikku-backup`,
-`komikku-downloader`, `serde_json`) uses `opt-level = "s"` to trim the
-`.so`. `.so`/APK byte sizes are printed by both workflows (baseline
-`rust-v1.14.3.4`: arm64 APK 39,593,379 bytes, `.so` 6,534,864 bytes).
+`crc32fast`, `zune-jpeg`) stay at `opt-level = 3`; cold glue
+(`komikku-backup`, `komikku-downloader`, `serde_json`) uses
+`opt-level = "s"` to trim the `.so`. Releases build with `--locked`
+(`CARGO_LOCKED=1` in `rust_release.yml`); the lockfile is refreshed by
+the push-CI artifact + commit on `master` before tagging. `.so`/APK
+byte sizes are printed by both workflows (baseline `rust-v1.14.3.5`:
+arm64 APK 39,626,147 bytes, `.so` 6,553,816 bytes).
 SQLite was re-audited: `chapters`/`mangas`/`history` already carry the
 needed indexes (incl. migration 50's `(manga_id, source_order)`), so no
 new migration was added.
@@ -142,7 +145,10 @@ rules (extensions' dynamic classloading keeps are unchanged).
 ## Manual on-device verification (CI cannot do this)
 
 ```bash
-adb logcat -s Komikku:I '*:S'   # (`R` is not a valid logcat priority; use Komikku:D for verbose/debug diagnostics)   # look for "rust: libkomikku_downloader loaded" + "rust hits:"
+adb logcat -s komikku-rust:I RustDownloader:I '*:S'   # look for "rust: libkomikku_downloader loaded" + "rust hits:"
+# (`R` is not a valid logcat priority — Rust logs carry the tag
+# `komikku-rust`, the Kotlin bridge logs under its class name; use
+# `:D`/`:V` on either tag for verbose diagnostics.)
 ```
 
 Checklist:
@@ -156,7 +162,17 @@ Checklist:
    tool still opens; encrypted CBZ still prompts/fails as before.
 5. Online reader scroll with the experimental fetch pref on: page turns
    prefetch, fast scrolls/chapter jumps abort in-flight fetches
-   immediately (watch logcat counters; no hung pages).
+   immediately (watch logcat counters; no hung pages). Pause a bulk
+   download, then open a downloaded CBZ offline — archiving/verify/
+   optimize operations must not be cancelled by the download stop.
+12. Cover update: set a new custom cover (or let a cover refresh) and
+    confirm the grid shows the new image, not a stale `.rustthumb.jpg`.
+13. Library search with a tracker account logged in but its filter set
+    to Disabled: plain-text search still hits the Rust index.
+14. Chapter sync on a 500+ chapter source: one batch Rust parse per
+    sync (watch for the chapter-batch log line), ordering unchanged.
+15. Cold start on DeX: no visible hang before the library appears;
+    WebView-dependent sources still spoof their package name.
 6. Library search: plain text and `-word` exclusions (Rust index),
    `id:`/`src:`, namespaces, numeric queries (Kotlin engine).
 11. Offline CBZ reader: STORE chapters open via slice reads (no

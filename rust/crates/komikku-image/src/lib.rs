@@ -74,8 +74,23 @@ fn probe_png(bytes: &[u8]) -> Option<ImageInfo> {
     if width == 0 || height == 0 {
         return None;
     }
-    // APNG animation control chunk.
-    let animated = contains(bytes, b"acTL");
+    // APNG detection by walking chunk headers (length + type) up to the
+    // first IDAT. A raw scan for b"acTL" would false-positive on those
+    // bytes appearing inside compressed pixel data (IDAT contents).
+    let mut animated = false;
+    let mut offset = 8usize;
+    while offset + 8 <= bytes.len() {
+        let length = be_u32(bytes, offset)? as usize;
+        let chunk_type = &bytes[offset + 4..offset + 8];
+        if chunk_type == b"acTL" {
+            animated = true;
+            break;
+        }
+        if chunk_type == b"IDAT" || chunk_type == b"IEND" {
+            break;
+        }
+        offset += 12 + length;
+    }
     Some(ImageInfo {
         format: "png",
         width,
@@ -227,13 +242,34 @@ pub fn probe_bytes(bytes: &[u8]) -> Option<ImageInfo> {
     None
 }
 
-/// Probes a file by reading at most the first [PROBE_LIMIT] bytes.
+/// Probes a file by reading only as much of its header as needed:
+/// starts at 4 KiB (enough for PNG/GIF/WebP headers and most JPEG SOF
+/// scans) and grows through 64 KiB / 256 KiB to the [PROBE_LIMIT] cap
+/// only while the probe keeps failing. The common case allocates 4 KiB
+/// instead of the old unconditional 1 MiB.
 pub fn probe_path(path: &Path) -> Option<ImageInfo> {
+
     let mut file = std::fs::File::open(path).ok()?;
-    let mut header = vec![0u8; PROBE_LIMIT];
-    let read = file.read(&mut header).ok()?;
-    header.truncate(read);
-    probe_bytes(&header)
+    let mut header = vec![0u8; 4096];
+    let mut read = file.read(&mut header).ok()?;
+    if let Some(info) = probe_bytes(&header[..read]) {
+        return Some(info);
+    }
+    for cap in [64 * 1024usize, 256 * 1024, PROBE_LIMIT] {
+        if read >= cap {
+            continue;
+        }
+        header.resize(cap, 0);
+        match file.read(&mut header[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(_) => break,
+        }
+        if let Some(info) = probe_bytes(&header[..read]) {
+            return Some(info);
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -598,16 +634,35 @@ mod tests {
     use super::*;
 
     fn png_bytes(width: u32, height: u32, animated: bool) -> Vec<u8> {
+        // Spec-shaped chunks (length + type + data + CRC placeholder;
+        // the probe walks lengths and never verifies CRCs).
         let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
         bytes.extend_from_slice(&13u32.to_be_bytes());
         bytes.extend_from_slice(b"IHDR");
         bytes.extend_from_slice(&width.to_be_bytes());
         bytes.extend_from_slice(&height.to_be_bytes());
         bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&[0, 0, 0, 0]); // IHDR CRC (unchecked)
         if animated {
+            bytes.extend_from_slice(&8u32.to_be_bytes());
             bytes.extend_from_slice(b"acTL");
+            bytes.extend_from_slice(&[0u8; 8]); // num_frames + num_plays
+            bytes.extend_from_slice(&[0, 0, 0, 0]); // CRC (unchecked)
         }
         bytes
+    }
+
+    #[test]
+    fn png_actl_inside_idat_data_is_not_animated() {
+        // The bytes "acTL" inside compressed pixel data must not read
+        // as an animation control chunk (the old raw scan false-holed).
+        let mut bytes = png_bytes(10, 10, false);
+        bytes.extend_from_slice(&8u32.to_be_bytes());
+        bytes.extend_from_slice(b"IDAT");
+        bytes.extend_from_slice(b"xxacTLyy");
+        bytes.extend_from_slice(&[0, 0, 0, 0]);
+        let info = probe_bytes(&bytes).expect("png probe");
+        assert!(!info.animated);
     }
 
     fn jpeg_bytes(width: u16, height: u16) -> Vec<u8> {

@@ -465,7 +465,9 @@ class MangaScreenModel(
                 // SY -->
                 val source = sourceManager.getOrStub(manga.source)
                 // SY <--
-                State.Success(
+                // KMK -->
+                val success = State.Success(
+                    // KMK <--
                     manga = manga,
                     source = source,
                     isFromSource = isFromSource,
@@ -498,6 +500,15 @@ class MangaScreenModel(
                     previewsRowCount = uiPreferences.previewsRowCount.get(),
                     // SY <--
                 )
+                // KMK -->
+                // Force the lazy chapter processing now, on this IO
+                // pipeline, instead of during first composition on Main
+                // (the lazy still re-evaluates per State copy, but the
+                // common first-open path no longer sorts on the UI thread).
+                success.processedChapters
+                success.chapterListItems
+                success
+                // KMK <--
             }
 
             // Start observe tracking since it only needs mangaId
@@ -2206,11 +2217,18 @@ class MangaScreenModel(
                 val unreadFilter = manga.unreadFilter
                 val downloadedFilter = manga.downloadedFilter
                 val bookmarkedFilter = manga.bookmarkedFilter
+                // KMK -->
+                // Hoisted: getChapterSort(manga) used to rebuild the whole
+                // comparator per comparison inside sortedWith.
+                val chapterSort = getChapterSort(manga)
+                // KMK <--
                 return asSequence()
                     .filter { (chapter) -> applyFilter(unreadFilter) { !chapter.read } }
                     .filter { (chapter) -> applyFilter(bookmarkedFilter) { chapter.bookmark } }
                     .filter { applyFilter(downloadedFilter) { it.isDownloaded || isLocalManga } }
-                    .sortedWith { (chapter1), (chapter2) -> getChapterSort(manga).invoke(chapter1, chapter2) }
+                    // KMK -->
+                    .sortedWith { (chapter1), (chapter2) -> chapterSort.invoke(chapter1, chapter2) }
+                    // KMK <--
             }
         }
     }

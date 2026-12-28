@@ -57,18 +57,36 @@ fun TachiyomiTheme(
 @Composable
 fun TachiyomiTheme(
     seedColor: Color?,
+    // KMK -->
+    // Explicit cover-based opt-in: when true the Dynamic theme is used
+    // from the first frame (seed falls back to the app-theme primary
+    // until the cover palette arrives), so the null -> Color transition
+    // animates in place instead of recreating the whole content tree
+    // under a different theme call site.
+    coverBased: Boolean = false,
+    // KMK <--
     appTheme: AppTheme? = null,
     amoled: Boolean? = null,
     typography: Typography = MaterialTheme.typography,
     content: @Composable () -> Unit,
 ) {
-    if (seedColor == null) {
+    if (!coverBased) {
         TachiyomiTheme(appTheme, amoled, content)
     } else {
         val uiPreferences = Injekt.get<UiPreferences>()
         val isAmoled = amoled ?: uiPreferences.themeDarkAmoled.get()
+        // KMK -->
+        val context = LocalContext.current
+        val isDark = isSystemInDarkTheme()
+        val effectiveAppTheme = appTheme ?: uiPreferences.appTheme.get()
+        val fallbackSeed = remember(effectiveAppTheme, isDark, isAmoled) {
+            getThemeColorScheme(context, effectiveAppTheme, isDark, isAmoled).primary
+        }
+        // KMK <--
         DynamicMaterialExpressiveTheme(
-            seedColor = seedColor,
+            // KMK -->
+            seedColor = seedColor ?: fallbackSeed,
+            // KMK <--
             isAmoled = isAmoled,
             style = uiPreferences.themeCoverBasedStyle.get(),
             typography = typography,

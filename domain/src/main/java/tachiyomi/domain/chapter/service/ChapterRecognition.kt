@@ -47,6 +47,7 @@ object ChapterRecognition {
         RustChapterRecognition.parseChapterNumber(mangaTitle, chapterName, chapterNumber)?.let { return it }
         // KMK <--
 
+
         // Get chapter title with lower case
         val cleanChapterName = chapterName.lowercase()
             // Remove manga title from chapter title.
@@ -78,6 +79,20 @@ object ChapterRecognition {
         // return the first number encountered
         return getChapterNumberFromMatch(numberMatch.first())
     }
+
+    // KMK -->
+    /**
+     * Batch variant for whole-sync callers: tries the Rust batch parse
+     * once, returns null on any miss so callers fall back to the
+     * per-item [parseChapterNumber] above (which itself prefers Rust).
+     */
+    fun parseChapterNumbers(
+        mangaTitle: String,
+        chapters: List<Pair<String, Double?>>,
+    ): DoubleArray? {
+        return RustChapterRecognition.parseChapterNumbers(mangaTitle, chapters)
+    }
+    // KMK <--
 
     /**
      * Check if chapter number is found and return it

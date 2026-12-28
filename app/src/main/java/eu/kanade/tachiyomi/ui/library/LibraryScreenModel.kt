@@ -1252,28 +1252,58 @@ class LibraryScreenModel(
                 .associateBy { it.id }
             // KMK -->
             // Rust library-index fast path (Phase 9): plain-text queries only.
-            // Any field operator, namespace component, tracker
-            // filter, or metadata source keeps the Kotlin engine below.
-            // Simple `-word` exclusions are handled by the Rust index
-            // (validated again inside RustLibraryIndex.search).
+            // Any field operator, namespace component, or ACTIVE tracker
+            // filter keeps the Kotlin engine below. Simple `-word`
+            // exclusions are handled by the Rust index (validated again
+            // inside RustLibraryIndex.search). A merely logged-in tracker
+            // whose filter is DISABLED must not disable the fast path.
             if (
-                loggedInTrackServices.isEmpty() &&
+                loggedInTrackServices.values.none { it != TriState.DISABLED } &&
                 !query.startsWith("id:", true) &&
                 !query.startsWith("src:", true) &&
                 parsedQuery.isNotEmpty() &&
                 parsedQuery.all { it is Text } &&
                 // Pure-numeric queries can mean "match the source id" in
                 // the Kotlin engine; the Rust index cannot express that.
-                parsedQuery.none { (it as Text).asQuery().all(Char::isDigit) } &&
-                unfiltered.none { isMetadataSource(it.libraryManga.manga.source) }
+                parsedQuery.none { (it as Text).asQuery().all(Char::isDigit) }
             ) {
-                // KMK -->
-                // Alias search titles live only in the metadata DB; the
-                // index covers title/author/artist/description/source/genres.
-                // KMK <--
                 val rustIds = RustLibraryIndex.search(unfiltered, query)
                 if (rustIds != null) {
-                    return unfiltered.fastFilter { it.libraryManga.manga.id in rustIds }
+                    // KMK -->
+                    // Metadata-source titles/tags live only in the metadata
+                    // DB: evaluate just those items with the Kotlin engine
+                    // (exact same call as the flow below) and union the
+                    // matches, instead of disabling the Rust index for the
+                    // whole library because one entry uses a metadata source.
+                    val metaMatchIds = unfiltered
+                        .filter { item ->
+                            val mangaId = item.libraryManga.manga.id
+                            isMetadataSource(item.libraryManga.manga.source) &&
+                                mangaWithMetaIds.binarySearch(mangaId) >= 0
+                        }
+                        .asFlow().cancellable().filter { item ->
+                            val mangaId = item.libraryManga.manga.id
+                            val sourceId = item.libraryManga.manga.source
+                            val tags = getSearchTags.await(mangaId)
+                            val titles = getSearchTitles.await(mangaId)
+                            filterManga(
+                                queries = parsedQuery,
+                                libraryManga = item.libraryManga,
+                                tracks = tracks[mangaId],
+                                source = sources[sourceId],
+                                checkGenre = false,
+                                searchTags = tags,
+                                searchTitles = titles,
+                                loggedInTrackServices = loggedInTrackServices,
+                            )
+                        }
+                        .map { it.libraryManga.manga.id }
+                        .toList().toSet()
+                    return unfiltered.fastFilter { item ->
+                        val mangaId = item.libraryManga.manga.id
+                        mangaId in rustIds || mangaId in metaMatchIds
+                    }
+                    // KMK <--
                 }
             }
             // KMK <--

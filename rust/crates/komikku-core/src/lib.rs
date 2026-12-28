@@ -39,8 +39,14 @@ use std::time::Duration;
 /// reads), which keeps pause/stop responsive even while the owning JNI
 /// call blocks a Kotlin IO thread.
 #[derive(Clone, Debug, Default)]
+struct TokenInner {
+    flag: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct CancellationToken {
-    flag: Arc<AtomicBool>,
+    inner: Arc<TokenInner>,
 }
 
 impl CancellationToken {
@@ -49,16 +55,39 @@ impl CancellationToken {
     }
 
     pub fn cancel(&self) {
-        self.flag.store(true, Ordering::Relaxed);
+        self.inner.flag.store(true, Ordering::Relaxed);
+        self.inner.notify.notify_waiters();
     }
 
     /// Clears the flag so a stopped engine can be started again.
     pub fn reset(&self) {
-        self.flag.store(false, Ordering::Relaxed);
+        self.inner.flag.store(false, Ordering::Relaxed);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::Relaxed)
+        self.inner.flag.load(Ordering::Relaxed)
+    }
+
+    /// Resolves as soon as the token is cancelled (immediately if it
+    /// already is). Designed for `tokio::select!` arms around sends,
+    /// stream reads, and gate waits so cancellation lands promptly
+    /// instead of at the next poll slice. The enable-before-recheck
+    /// ordering makes lost wakeups impossible: a cancel racing the
+    /// `enable()` call is either seen by the flag recheck or delivered
+    /// through the registered notification.
+    pub async fn cancelled(&self) {
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Sleeps until `duration` elapses or the token is cancelled.
@@ -154,6 +183,7 @@ pub fn shared_runtime() -> &'static tokio::runtime::Runtime {
             .clamp(2, 4);
         match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers)
+            .max_blocking_threads(8)
             .on_thread_start(lower_current_thread_priority)
             .enable_all()
             .build()
@@ -185,6 +215,7 @@ pub fn new_runtime() -> CoreResult<tokio::runtime::Runtime> {
         .clamp(2, 4);
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
+        .max_blocking_threads(8)
         .on_thread_start(lower_current_thread_priority)
         .enable_all()
         .build()
@@ -203,7 +234,10 @@ static LOG_INIT: Once = Once::new();
 pub fn init_logging() {
     LOG_INIT.call_once(|| {
         let _ = log::set_logger(&Logger);
-        log::set_max_level(log::LevelFilter::Trace);
+        // Info, not Trace: at Trace the reqwest/hyper/h2/rustls stack
+        // allocates a log string per frame even when nobody reads the
+        // output. komikku-rust's own Info diagnostics stay visible.
+        log::set_max_level(log::LevelFilter::Info);
     });
 }
 
@@ -275,6 +309,29 @@ mod tests {
         assert!(token.is_cancelled());
         token.reset();
         assert!(!clone.is_cancelled());
+    }
+
+    #[test]
+    fn cancelled_future_resolves_on_cancel_and_when_pre_cancelled() {
+        let runtime = new_runtime().expect("runtime builds");
+        // Already-cancelled token resolves immediately (no hang).
+        let token = CancellationToken::new();
+        token.cancel();
+        runtime.block_on(token.cancelled());
+        // A cancel from another task wakes a pending cancelled() wait
+        // promptly instead of at some later poll slice.
+        let token = CancellationToken::new();
+        let canceller = token.clone();
+        let waiter = runtime.spawn(async move {
+            tokio::select! {
+                _ = canceller.cancelled() => true,
+                _ = tokio::time::sleep(Duration::from_secs(30)) => false,
+            }
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        token.cancel();
+        let woke = runtime.block_on(waiter).expect("waiter task");
+        assert!(woke, "cancelled() must win the select promptly");
     }
 
     #[test]

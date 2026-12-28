@@ -254,6 +254,14 @@ pub fn normalize_title(title: &str) -> String {
 pub fn fuzzy_score(query: &str, target: &str) -> Option<i32> {
     let query = normalize_title(query);
     let target = normalize_title(target);
+    fuzzy_score_normalized(&query, &target)
+}
+
+/// [fuzzy_score] core for inputs that are ALREADY normalized with
+/// [normalize_title]: skips re-normalizing (and its allocations) on hot
+/// paths like the library index, where titles/search text are
+/// normalized once at index time and queried thousands of times.
+pub fn fuzzy_score_normalized(query: &str, target: &str) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
     }
@@ -296,7 +304,7 @@ pub fn matches_query(query: &str, target: &str) -> bool {
     if normalize_title(target).contains(&query) {
         return true;
     }
-    fuzzy_score(&query, target).is_some()
+    fuzzy_score_normalized(&query, &normalize_title(target)).is_some()
 }
 
 /// Reading progress as a 0.0..=1.0 fraction; `total == 0` means no chapters

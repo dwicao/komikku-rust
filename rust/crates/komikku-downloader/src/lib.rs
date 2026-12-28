@@ -58,9 +58,28 @@ fn is_stopped() -> bool {
 /// The gate implementation itself lives in `komikku-network` (Phase 4).
 static HOSTS: OnceLock<Mutex<HashMap<String, Arc<HostGate>>>> = OnceLock::new();
 /// Global in-flight semaphore, created from the first call's `global_limit`.
-static GLOBAL_SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-/// One shared HTTP client: keep-alive connection pooling across chapters.
-static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static GLOBAL_SEM: OnceLock<Mutex<Arc<tokio::sync::Semaphore>>> = OnceLock::new();
+
+/// The process-wide global in-flight semaphore, resized when a later
+/// batch asks for a different `global_limit` (the old `OnceLock` froze
+/// the first batch's limit forever). Growing adds permits in place;
+/// shrinking swaps in a fresh semaphore — pages already holding permits
+/// on the old one finish against it, new pages use the new cap.
+fn global_semaphore(limit: usize) -> Arc<tokio::sync::Semaphore> {
+    let cell = GLOBAL_SEM.get_or_init(|| Mutex::new(Arc::new(tokio::sync::Semaphore::new(1))));
+    let mut current = lock(cell);
+    let target = limit.max(1);
+    if current.available_permits() < target {
+        let missing = target - current.available_permits();
+        if current.add_permits(missing).is_ok() {
+            return current.clone();
+        }
+    }
+    if current.available_permits() > target {
+        *current = Arc::new(tokio::sync::Semaphore::new(target));
+    }
+    current.clone()
+}
 
 fn default_global_limit() -> usize {
     8
@@ -160,9 +179,15 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 fn get_gate(host: &str, initial_limit: usize, rate_per_sec: f64) -> Arc<HostGate> {
     let hosts = HOSTS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = lock(hosts);
-    map.entry(host.to_string())
+    let gate = map
+        .entry(host.to_string())
         .or_insert_with(|| Arc::new(HostGate::new(initial_limit, rate_per_sec)))
-        .clone()
+        .clone();
+    // Later batches may carry different settings (the Kotlin prefs are
+    // user-tunable between runs): refresh the ceiling instead of
+    // freezing the first batch's limit for the process lifetime.
+    gate.set_limit(initial_limit);
+    gate
 }
 
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
@@ -196,7 +221,9 @@ fn sniff_extension(bytes: &[u8]) -> Option<&'static str> {
         } else {
             None
         }
-    } else if bytes.len() >= 12 && &bytes[4..12] == b"JXL    " {
+    } else if bytes.len() >= 12 && &bytes[4..8] == b"JXL " {
+        // ISOBMFF container: box size (4) + "JXL " brand + CRLF signature.
+        // (The old 8-byte space-padded compare could never match.)
         Some("jxl")
     } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0x0A {
         Some("jxl")
@@ -360,21 +387,6 @@ fn error_result(message: &str) -> String {
     serde_json::to_string(&progress).unwrap_or_else(|_| "{}".to_string())
 }
 
-fn get_client(manifest: &Manifest) -> reqwest::Client {
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(30))
-                .timeout(Duration::from_secs(120))
-                .pool_max_idle_per_host((manifest.per_host_limit * 2).clamp(2, 16))
-                .gzip(true)
-                .brotli(true)
-                .build()
-                .unwrap_or_default()
-        })
-        .clone()
-}
-
 /// Sleeps in short slices so a pause/stop interrupts backoff promptly.
 /// Returns `false` when stopped.
 async fn sleep_or_stopped(duration: Duration) -> bool {
@@ -456,21 +468,29 @@ async fn download_page(
         // Conditional request from the shared validator cache (Phase 4):
         // a 304 saves the whole page body; validators are refreshed below
         // on every 200 response and persisted once per batch in `run`.
-        if let Some(cache) = &config.etag_cache {
-            let validators = lock(cache)
-                .get(&page.url)
-                .map(|(etag, last_modified)| (etag.to_string(), last_modified.to_string()));
-            if let Some((etag, last_modified)) = validators {
-                if !etag.is_empty() {
-                    if let Ok(value) = reqwest::header::HeaderValue::from_bytes(etag.as_bytes()) {
-                        builder = builder.header(reqwest::header::IF_NONE_MATCH, value);
+        // Validators are only sent when the completed page file already
+        // exists (same rule as komikku-network::fetch_to_file): a 304
+        // against nothing on disk cannot be satisfied.
+        let page_exists = existing_bases(dir.to_str().unwrap_or("")).contains(&page.filename);
+        if page_exists {
+            if let Some(cache) = &config.etag_cache {
+                let validators = lock(cache)
+                    .get(&page.url)
+                    .map(|(etag, last_modified)| (etag.to_string(), last_modified.to_string()));
+                if let Some((etag, last_modified)) = validators {
+                    if !etag.is_empty() {
+                        if let Ok(value) =
+                            reqwest::header::HeaderValue::from_bytes(etag.as_bytes())
+                        {
+                            builder = builder.header(reqwest::header::IF_NONE_MATCH, value);
+                        }
                     }
-                }
-                if !last_modified.is_empty() {
-                    if let Ok(value) =
-                        reqwest::header::HeaderValue::from_bytes(last_modified.as_bytes())
-                    {
-                        builder = builder.header(reqwest::header::IF_MODIFIED_SINCE, value);
+                    if !last_modified.is_empty() {
+                        if let Ok(value) =
+                            reqwest::header::HeaderValue::from_bytes(last_modified.as_bytes())
+                        {
+                            builder = builder.header(reqwest::header::IF_MODIFIED_SINCE, value);
+                        }
                     }
                 }
             }
@@ -486,7 +506,15 @@ async fn download_page(
 
         let mut last_error = String::new();
         let mut delay = Duration::from_millis(0);
-        match builder.send().await {
+        let send_result = tokio::select! {
+            biased;
+            _ = cancellation().cancelled() => {
+                gate.on_failure();
+                return stopped();
+            }
+            result = builder.send() => result,
+        };
+        match send_result {
             Ok(mut response) => {
                 let status = response.status();
                 if status.is_success() {
@@ -515,7 +543,15 @@ async fn download_page(
                                     stream_error = Some("stopped".to_string());
                                     break;
                                 }
-                                match response.chunk().await {
+                                let chunk_result = tokio::select! {
+                                    biased;
+                                    _ = cancellation().cancelled() => {
+                                        stream_error = Some("stopped".to_string());
+                                        break;
+                                    }
+                                    result = response.chunk() => result,
+                                };
+                                match chunk_result {
                                     Ok(Some(bytes)) => {
                                         if first.len() < 16 {
                                             let take = (16 - first.len()).min(bytes.len());
@@ -668,19 +704,32 @@ async fn run(manifest_path: &str, progress_path: &str) -> String {
         Err(e) => return error_result(&format!("parse manifest: {e}")),
     };
 
-    let client = get_client(&manifest);
-    let global_sem = GLOBAL_SEM
-        .get_or_init(|| {
-            Arc::new(tokio::sync::Semaphore::new(manifest.global_limit.max(1)))
-        })
-        .clone();
-    let etag_cache = if manifest.etag_cache_path.is_empty() {
-        None
+    // One shared reqwest pool for bulk downloads AND reader fetches
+    // (komikku-network::shared_client): same TLS roots, same keep-alive
+    // connections, same per-host gates. The old private CLIENT singleton
+    // duplicated all of that per process.
+    let client = komikku_network::shared_client(8);
+    // Global cap follows the current settings instead of freezing at the
+    // first batch: active sources x per-source limit, clamped by the
+    // manifest's global_limit (komikku_network::update_concurrency).
+    // Manifests carry exactly one chapter; Kotlin launches batches
+    // concurrently, so the active-source estimate is recovered from the
+    // manifest's own limits (global = sources x per-source in Kotlin).
+    let active_sources = if manifest.per_host_limit > 0 {
+        (manifest.global_limit / manifest.per_host_limit).max(1)
     } else {
-        Some(Arc::new(Mutex::new(komikku_network::ETagCache::load(Path::new(
-            &manifest.etag_cache_path,
-        )))))
+        1
     };
+    let global_limit = komikku_network::update_concurrency(
+        active_sources,
+        manifest.per_host_limit,
+        manifest.global_limit,
+    );
+    let global_sem = global_semaphore(global_limit);
+    // One shared validator cache for downloads and reader fetches (the
+    // downloader previously loaded its own instance from the same file,
+    // racing the reader's instance on every save).
+    let etag_cache = fetch_etag_cache(&manifest.etag_cache_path).cloned();
     let config = Arc::new(Config {
         per_host_limit: manifest.per_host_limit,
         rate_per_host_per_sec: manifest.rate_per_host_per_sec,
@@ -775,6 +824,12 @@ async fn run(manifest_path: &str, progress_path: &str) -> String {
 /// on the same runtime; cancellation goes through the shared token.
 pub fn download_manifest(manifest_path: &str, progress_path: &str) -> String {
     komikku_core::init_logging();
+    // The global token scopes ONLY bulk-download batches: reset it at
+    // batch entry so a previous pause/stop cannot poison the next run,
+    // while a stop requested mid-batch still lands. Archive/verify/
+    // backup/extract/optimize operations use their own scoped tokens
+    // and are never aborted by download pause/stop (see their JNI fns).
+    cancellation().reset();
     log::info!("rust download batch starting: manifest={manifest_path}");
     let started = Instant::now();
     let result = komikku_core::shared_runtime().block_on(run(manifest_path, progress_path));
@@ -783,6 +838,21 @@ pub fn download_manifest(manifest_path: &str, progress_path: &str) -> String {
         started.elapsed().as_millis()
     );
     result
+}
+
+/// Library entry point: installs the logcat logger exactly once at load
+/// time (instead of only inside the first bulk download), so every FFI
+/// path logs consistently from the first call. Returns the JNI version
+/// the caller should negotiate for.
+#[no_mangle]
+pub extern "system" fn JNI_OnLoad(
+    _vm: jni::JavaVM,
+    _reserved: *mut std::ffi::c_void,
+) -> jint {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        komikku_core::init_logging();
+    }));
+    jni::sys::JNI_VERSION_1_6
 }
 
 // --- JNI boundary (called from eu.kanade.tachiyomi.data.download.RustDownloader) ---
@@ -891,11 +961,11 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nat
     let dir = jni_string_arg(&mut env, &dir);
     let out_cbz = jni_string_arg(&mut env, &out_cbz);
     let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        match komikku_archive::archive_chapter_dir(
-            Path::new(&dir),
-            Path::new(&out_cbz),
-            cancellation(),
-        ) {
+        // Scoped token: archiving is a post-download unit of work, never
+        // cancelled by download pause/stop. The token drops with this
+        // call (RAII), so no registry entry can leak.
+        let scoped = komikku_core::CancellationToken::new();
+        match komikku_archive::archive_chapter_dir(Path::new(&dir), Path::new(&out_cbz), &scoped) {
             Ok(stats) => serde_json::json!({
                 "ok": true,
                 "entries": stats.entries,
@@ -918,7 +988,8 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nat
 ) -> jstring {
     let path = jni_string_arg(&mut env, &path);
     let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        match komikku_archive::verify_cbz(Path::new(&path), cancellation()) {
+        let scoped = komikku_core::CancellationToken::new();
+        match komikku_archive::verify_cbz(Path::new(&path), &scoped) {
             Ok(report) => serde_json::json!({
                 "ok": true,
                 "entries": report.entries,
@@ -941,7 +1012,8 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nat
 ) -> jstring {
     let path = jni_string_arg(&mut env, &path);
     let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        match komikku_backup::validate_backup(Path::new(&path), cancellation()) {
+        let scoped = komikku_core::CancellationToken::new();
+        match komikku_backup::validate_backup(Path::new(&path), &scoped) {
             Ok(report) => serde_json::json!({
                 "ok": true,
                 "valid": report.valid,
@@ -1044,8 +1116,13 @@ fn jni_byte_array_result(env: &mut JNIEnv<'_>, bytes: &[u8]) -> jbyteArray {
     match env.new_byte_array(bytes.len() as jint) {
         Ok(array) => {
             if !bytes.is_empty() {
-                let signed: Vec<jbyte> = bytes.iter().map(|b| *b as jbyte).collect();
-                let _ = env.set_byte_array_region(&array, 0, &signed);
+                // SAFETY: jbyte is i8 and u8/i8 share size/alignment; the
+                // slice is only read by the region copy and `bytes`
+                // outlives this call. Avoids a full Vec<jbyte> clone of
+                // every payload crossing JNI.
+                let signed: &[jbyte] =
+                    unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const jbyte, bytes.len()) };
+                let _ = env.set_byte_array_region(&array, 0, signed);
             }
             array.into_raw()
         }
@@ -1294,13 +1371,34 @@ fn fetch_etag_cache(path: &str) -> Option<&'static Arc<Mutex<komikku_network::ET
     }))
 }
 
+/// Last flush time of the shared reader ETag cache; saves are debounced
+/// to at most one full TSV rewrite per 30 s (bulk batches still flush at
+/// batch end in `run`). In-memory validators are always up to date.
+static FETCH_ETAG_LAST_SAVE: OnceLock<Mutex<Instant>> = OnceLock::new();
+
+fn save_fetch_etag_debounced(
+    cache: &Arc<Mutex<komikku_network::ETagCache>>,
+    path: &Path,
+) {
+    let cell = FETCH_ETAG_LAST_SAVE.get_or_init(|| Mutex::new(Instant::now() - Duration::from_secs(3600)));
+    let mut last = lock(cell);
+    if last.elapsed() >= Duration::from_secs(30) {
+        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.save(path) {
+            *last = Instant::now();
+        }
+    }
+}
+
 fn host_gate_for(host: &str, limit: usize, rate_per_sec: f64) -> Arc<HostGate> {
     let hosts = HOSTS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = hosts.lock().unwrap_or_else(|p| p.into_inner());
-    guard
+    let gate = guard
         .entry(host.to_string())
         .or_insert_with(|| Arc::new(HostGate::new(limit.max(1), rate_per_sec)))
-        .clone()
+        .clone();
+    gate.set_limit(limit);
+    gate
 }
 
 /// Streaming single-page fetch for the online reader fast path: downloads
@@ -1348,8 +1446,7 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nat
             Ok(outcome) => {
                 if let Some(cache) = cache {
                     if !etag_cache_path.is_empty() {
-                        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-                        guard.save(Path::new(&etag_cache_path));
+                        save_fetch_etag_debounced(cache, Path::new(&etag_cache_path));
                     }
                 }
                 serde_json::json!({
@@ -1409,7 +1506,7 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nat
 ) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         komikku_network::warmup_shared_client();
-        let _ = get_client(&Manifest::default());
+        let _ = komikku_network::shared_client(8);
     }));
 }
 
@@ -1494,12 +1591,8 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nat
     let entry_name = jni_string_arg(&mut env, &entry_name);
     let dest_path = jni_string_arg(&mut env, &dest_path);
     let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        match komikku_archive::extract_stored_entry(
-            Path::new(&path),
-            &entry_name,
-            Path::new(&dest_path),
-            cancellation(),
-        ) {
+        let scoped = komikku_core::CancellationToken::new();
+        match komikku_archive::extract_stored_entry(Path::new(&path), &entry_name, Path::new(&dest_path), &scoped) {
             Ok(Some(bytes)) => {
                 serde_json::json!({"ok": true, "fast": true, "bytes": bytes}).to_string()
             }
@@ -1553,7 +1646,8 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nat
                 None
             },
         };
-        match komikku_archive::optimize_cbz(Path::new(&path), &options, cancellation()) {
+        let scoped = komikku_core::CancellationToken::new();
+        match komikku_archive::optimize_cbz(Path::new(&path), &options, &scoped) {
             Ok(report) => serde_json::json!({
                 "ok": true,
                 "entries": report.entries,
@@ -1646,6 +1740,16 @@ mod tests {
         assert!(first >= Duration::from_secs(1) && first <= Duration::from_secs(2));
         let third = backoff(3, None);
         assert!(third >= Duration::from_secs(4) && third <= Duration::from_secs(8));
+    }
+
+    #[test]
+    fn sniff_extension_detects_isobmff_jxl_brand() {
+        // ISOBMFF: box size (4 bytes) + "JXL " major brand + signature.
+        // The old compare against b"JXL    " (space-padded) never matched.
+        let mut jxl = vec![0, 0, 0, 12];
+        jxl.extend_from_slice(b"JXL ");
+        jxl.extend_from_slice(&[0x0D, 0x0A, 0x87, 0x0A]);
+        assert_eq!(sniff_extension(&jxl), Some("jxl"));
     }
 
     #[test]

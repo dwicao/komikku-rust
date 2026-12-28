@@ -48,6 +48,9 @@ opt-level = 3
 [profile.release.package.crc32fast]
 opt-level = 3
 
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
 [profile.release.package.komikku-backup]
 opt-level = "s"
 

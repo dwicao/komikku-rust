@@ -38,9 +38,12 @@ class PaletteScreen(
 
         val seedColor = seedColor?.let { Color(it) } ?: MaterialTheme.colorScheme.primary
 
+        // KMK -->
         TachiyomiTheme(
-            seedColor = seedColor.takeIf { themeCoverBased },
+            seedColor = seedColor,
+            coverBased = themeCoverBased,
         ) {
+            // KMK <--
             MaterialThemeContent(seedColor)
         }
     }

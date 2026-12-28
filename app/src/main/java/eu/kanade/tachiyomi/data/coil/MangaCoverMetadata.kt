@@ -20,6 +20,13 @@ object MangaCoverMetadata {
     private val preferences by injectLazy<LibraryPreferences>()
     private val coverCache by injectLazy<CoverCache>()
 
+    // KMK -->
+    // load() now runs on a background dispatcher at startup; savePrefs()
+    // must not overwrite the persisted maps before it has run.
+    @Volatile
+    private var loaded = false
+    // KMK <--
+
     fun load() {
         val ratios = preferences.coverRatios.get()
         MangaCover.coverRatioMap = ConcurrentHashMap(
@@ -48,6 +55,9 @@ object MangaCoverMetadata {
                 }
             }.toMap(),
         )
+        // KMK -->
+        loaded = true
+        // KMK <--
     }
 
     /**
@@ -151,6 +161,9 @@ object MangaCoverMetadata {
     }
 
     fun savePrefs() {
+        // KMK -->
+        if (!loaded) return
+        // KMK <--
         val mapCopy = MangaCover.coverRatioMap.toMap()
         preferences.coverRatios.set(mapCopy.map { "${it.key}|${it.value}" }.toSet())
         val mapColorCopy = MangaCover.dominantCoverColorMap.toMap()

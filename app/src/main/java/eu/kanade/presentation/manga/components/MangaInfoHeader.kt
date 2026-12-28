@@ -64,7 +64,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -164,17 +164,21 @@ fun MangaInfoBox(
             // KMK <--
             modifier = Modifier
                 .matchParentSize()
-                .drawWithContent {
-                    drawContent()
-                    drawRect(
-                        brush = Brush.verticalGradient(
-                            colors = backdropGradientColors,
-                            // KMK -->
-                            startY = size.height / 2,
-                            // KMK <--
-                        ),
+                // KMK -->
+                // drawWithCache: the gradient brush depends only on size
+                // (and the theme background), so it is built once per
+                // size instead of allocating a Brush on every draw.
+                .drawWithCache {
+                    val brush = Brush.verticalGradient(
+                        colors = backdropGradientColors,
+                        startY = size.height / 2,
                     )
+                    onDrawBehind {
+                        drawContent()
+                        drawRect(brush = brush)
+                    }
                 }
+                // KMK <--
                 // KMK -->
                 .background(MaterialTheme.colorScheme.surfaceTint.copy(alpha = 0.4f))
                 .blur(7.dp)

@@ -2,9 +2,7 @@ name: Release Builder
 # Build a stable release on a tag v* newly pushed
 
 on:
-  push:
-    tags:
-      - v*
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

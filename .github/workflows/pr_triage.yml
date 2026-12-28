@@ -35,10 +35,7 @@
 name: PR triage
 
 on:
-  # Needed to label and close pull requests from forks; safe here because nothing from the
-  # PR's head is checked out or run (see SECURITY above).
-  pull_request_target: # zizmor: ignore[dangerous-triggers]
-    types: [opened, edited]
+  workflow_dispatch:
 
 permissions:
   pull-requests: write

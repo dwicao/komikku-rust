@@ -156,18 +156,20 @@ impl TokenBucket {
 
 /// Per-host adaptive gate: concurrency limit + token bucket + cooldown.
 ///
-/// Implemented with a short polling loop instead of `Notify` on purpose:
-/// the loop also polls the caller's cancellation token, so waiting tasks
-/// notice a Kotlin pause within ~100 ms. At the concurrency levels used
-/// here (tens of waiters) the polling cost is negligible.
+/// Waiters park on a `Notify` that every release path signals, so a
+/// freed slot wakes the next waiter immediately; the only sleeps left
+/// are time-based (cooldown / token refill), capped at 100 ms, raced
+/// against the caller's cancellation token via `select!`.
 pub struct HostGate {
     inner: Mutex<HostInner>,
+    notify: tokio::sync::Notify,
 }
 
 struct HostInner {
     inflight: usize,
     limit: usize,
     max_limit: usize,
+    initial_limit: usize,
     bucket: TokenBucket,
     cooldown_until: Instant,
     successes: usize,
@@ -188,10 +190,12 @@ impl HostGate {
                 inflight: 0,
                 limit,
                 max_limit: (limit * 4).clamp(limit, 16),
+                initial_limit: limit,
                 bucket: TokenBucket::new(rate, burst, now),
                 cooldown_until: now,
                 successes: 0,
             }),
+            notify: tokio::sync::Notify::new(),
         }
     }
 
@@ -201,6 +205,12 @@ impl HostGate {
             if token.is_cancelled() {
                 return false;
             }
+            // Register for wakeup BEFORE checking state: a release that
+            // races this registration is either seen by the state check
+            // below or delivered through the notification — never lost.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let wait = {
                 let mut g = lock(&self.inner);
                 let now = Instant::now();
@@ -212,25 +222,64 @@ impl HostGate {
                     g.bucket.try_take();
                     return true;
                 } else if g.inflight >= g.limit {
-                    Duration::from_millis(15)
+                    // Parked on Notify; the sleep arm only bounds the
+                    // wait in case a signal is somehow missed.
+                    Duration::from_millis(100)
                 } else {
-                    // Waiting for one token to refill.
+                    // Waiting for one token to refill (time-based).
                     g.bucket.wait_for_token(now)
                 }
             };
-            tokio::time::sleep(wait.min(Duration::from_millis(100))).await;
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => return false,
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(wait.min(Duration::from_millis(100))) => {}
+            }
         }
     }
 
-    pub fn on_success(&self) {
-        let mut g = lock(&self.inner);
-        g.inflight = g.inflight.saturating_sub(1);
-        g.successes += 1;
-        // Additive increase: slowly probe for more concurrency after a
-        // sustained run of successes, never above the configured ceiling.
-        if g.successes % 25 == 0 && g.limit < g.max_limit {
-            g.limit += 1;
+    /// Replaces the configured ceiling (called when the first `OnceLock`
+    /// creation should no longer freeze the limit forever): the adaptive
+    /// limit is clamped into the new range and waiters are woken in case
+    /// the ceiling grew. Throttled state (cooldown, shrunken limit below
+    /// the new initial value) is preserved adaptively.
+    pub fn set_limit(&self, initial_limit: usize) {
+        let limit = initial_limit.max(1);
+        {
+            let mut g = lock(&self.inner);
+            if limit != g.initial_limit {
+                let raised = limit > g.initial_limit;
+                g.initial_limit = limit;
+                g.max_limit = (limit * 4).clamp(limit, 16);
+                if g.limit > g.max_limit {
+                    g.limit = g.max_limit;
+                }
+                // A raised configured limit applies immediately (the
+                // user explicitly asked for more parallelism); an
+                // unchanged config (per-page get_gate calls) must NOT
+                // undo throttle shrinkage, and a lowered config only
+                // clamps the ceiling.
+                if raised && g.limit < limit {
+                    g.limit = limit;
+                }
+            }
         }
+        self.notify.notify_waiters();
+    }
+
+    pub fn on_success(&self) {
+        {
+            let mut g = lock(&self.inner);
+            g.inflight = g.inflight.saturating_sub(1);
+            g.successes += 1;
+            // Additive increase: slowly probe for more concurrency after a
+            // sustained run of successes, never above the configured ceiling.
+            if g.successes % 25 == 0 && g.limit < g.max_limit {
+                g.limit += 1;
+            }
+        }
+        self.notify.notify_waiters();
     }
 
     /// Server asked us to slow down: shrink the limit and pause this host.
@@ -248,8 +297,11 @@ impl HostGate {
     }
 
     pub fn on_failure(&self) {
-        let mut g = lock(&self.inner);
-        g.inflight = g.inflight.saturating_sub(1);
+        {
+            let mut g = lock(&self.inner);
+            g.inflight = g.inflight.saturating_sub(1);
+        }
+        self.notify.notify_waiters();
     }
 
     /// Current adaptive concurrency limit (diagnostics/tests).
@@ -266,9 +318,14 @@ impl HostGate {
 /// writes to a sibling `.tmp` file and renames atomically; callers save
 /// once per batch, not per request. URLs or validators containing tabs or
 /// newlines are dropped by [put](Self::put) rather than corrupting the file.
+/// Hard bound on cached validators; oldest-inserted entries evict first
+/// so the shared cache (downloads + reader) can never grow without bound.
+const ETAG_CACHE_MAX_ENTRIES: usize = 4096;
+
 #[derive(Default)]
 pub struct ETagCache {
     entries: HashMap<String, (String, String)>,
+    order: std::collections::VecDeque<String>,
     dirty: bool,
 }
 
@@ -292,7 +349,11 @@ impl ETagCache {
                     continue;
                 }
                 let last_modified = parts.next().unwrap_or("").to_string();
-                cache.entries.insert(url.to_string(), (etag.to_string(), last_modified));
+                let key = url.to_string();
+                if !cache.entries.contains_key(&key) {
+                    cache.order.push_back(key.clone());
+                }
+                cache.entries.insert(key, (etag.to_string(), last_modified));
             }
         }
         cache
@@ -312,6 +373,17 @@ impl ETagCache {
         let key = url.to_string();
         let value = (etag.to_string(), last_modified.to_string());
         if self.entries.get(&key) != Some(&value) {
+            if !self.entries.contains_key(&key) {
+                self.order.push_back(key.clone());
+                while self.entries.len() >= ETAG_CACHE_MAX_ENTRIES {
+                    match self.order.pop_front() {
+                        Some(oldest) => {
+                            self.entries.remove(&oldest);
+                        }
+                        None => break,
+                    }
+                }
+            }
             self.entries.insert(key, value);
             self.dirty = true;
         }
@@ -341,7 +413,16 @@ impl ETagCache {
             out.push_str(last_modified);
             out.push('\n');
         }
-        let tmp = path.with_extension("tmp");
+        // Unique sibling temp (pid + process-wide counter): the old fixed
+        // ".tmp" name collided when the downloader and reader caches were
+        // saved concurrently, corrupting each other's flush.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let tmp = path.with_extension(format!(
+            "tmp.{}.{}",
+            std::process::id(),
+            SAVE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
         let saved = std::fs::write(&tmp, out).is_ok() && std::fs::rename(&tmp, path).is_ok();
         if saved {
             self.dirty = false;
@@ -583,21 +664,29 @@ pub async fn fetch_to_file(
         }
 
         let mut builder = client.get(url);
-        if let Some(cache) = etag_cache {
-            let validators = lock(cache)
-                .get(url)
-                .map(|(etag, last_modified)| (etag.to_string(), last_modified.to_string()));
-            if let Some((etag, last_modified)) = validators {
-                if !etag.is_empty() {
-                    if let Ok(value) = reqwest::header::HeaderValue::from_bytes(etag.as_bytes()) {
-                        builder = builder.header(reqwest::header::IF_NONE_MATCH, value);
+        // Validators are only sent when a non-empty local copy exists to
+        // revalidate: a bare 304 would otherwise be fatal ("304 without
+        // local copy") for first-time downloads of previously-seen URLs.
+        let local_copy_exists = std::fs::metadata(dest).map(|m| m.len() > 0).unwrap_or(false);
+        if local_copy_exists {
+            if let Some(cache) = etag_cache {
+                let validators = lock(cache)
+                    .get(url)
+                    .map(|(etag, last_modified)| (etag.to_string(), last_modified.to_string()));
+                if let Some((etag, last_modified)) = validators {
+                    if !etag.is_empty() {
+                        if let Ok(value) =
+                            reqwest::header::HeaderValue::from_bytes(etag.as_bytes())
+                        {
+                            builder = builder.header(reqwest::header::IF_NONE_MATCH, value);
+                        }
                     }
-                }
-                if !last_modified.is_empty() {
-                    if let Ok(value) =
-                        reqwest::header::HeaderValue::from_bytes(last_modified.as_bytes())
-                    {
-                        builder = builder.header(reqwest::header::IF_MODIFIED_SINCE, value);
+                    if !last_modified.is_empty() {
+                        if let Ok(value) =
+                            reqwest::header::HeaderValue::from_bytes(last_modified.as_bytes())
+                        {
+                            builder = builder.header(reqwest::header::IF_MODIFIED_SINCE, value);
+                        }
                     }
                 }
             }
@@ -611,7 +700,7 @@ pub async fn fetch_to_file(
             }
         }
 
-        let outcome = run_fetch_attempt(builder, dest, token).await;
+        let outcome = run_fetch_attempt(builder, dest, token, attempt).await;
         match outcome {
             AttemptOutcome::Success(success, validators) => {
                 if let Some(gate) = gate {
@@ -655,10 +744,16 @@ async fn run_fetch_attempt(
     builder: reqwest::RequestBuilder,
     dest: &Path,
     token: &komikku_core::CancellationToken,
+    attempt: u32,
 ) -> AttemptOutcome {
     use tokio::io::AsyncWriteExt;
 
-    let mut response = match builder.send().await {
+    let send_result = tokio::select! {
+        biased;
+        _ = token.cancelled() => return AttemptOutcome::Cancelled,
+        result = builder.send() => result,
+    };
+    let mut response = match send_result {
         Ok(response) => response,
         Err(e) => {
             if token.is_cancelled() {
@@ -670,7 +765,7 @@ async fn run_fetch_attempt(
             if is_certificate_error(&e) {
                 return AttemptOutcome::Fatal(FetchError::Tls(format!("{e}")));
             }
-            let delay = backoff(1, None);
+            let delay = backoff(attempt, None);
             return AttemptOutcome::Retryable {
                 message: format!("{e}"),
                 delay,
@@ -704,7 +799,7 @@ async fn run_fetch_attempt(
         return if retryable {
             AttemptOutcome::Retryable {
                 message: format!("HTTP {status}"),
-                delay: backoff(1, retry_after),
+                delay: backoff(attempt, retry_after),
             }
         } else {
             AttemptOutcome::Fatal(FetchError::Http {
@@ -744,7 +839,15 @@ async fn run_fetch_attempt(
             let _ = tokio::fs::remove_file(&tmp_path).await;
             return AttemptOutcome::Cancelled;
         }
-        match response.chunk().await {
+        let chunk_result = tokio::select! {
+            biased;
+            _ = token.cancelled() => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return AttemptOutcome::Cancelled;
+            }
+            result = response.chunk() => result,
+        };
+        match chunk_result {
             Ok(Some(bytes)) => {
                 if let Err(e) = file.write_all(&bytes).await {
                     let _ = tokio::fs::remove_file(&tmp_path).await;
@@ -757,7 +860,7 @@ async fn run_fetch_attempt(
                 let _ = tokio::fs::remove_file(&tmp_path).await;
                 return AttemptOutcome::Retryable {
                     message: format!("body: {e}"),
-                    delay: backoff(1, None),
+                    delay: backoff(attempt, None),
                 };
             }
         }
@@ -855,6 +958,22 @@ mod tests {
         assert_eq!(gate.current_limit(), 1);
         gate.on_failure();
         assert_eq!(gate.current_limit(), 1);
+    }
+
+    #[test]
+    fn gate_set_limit_only_applies_on_config_change() {
+        let gate = HostGate::new(2, 0.0);
+        gate.on_throttled(Duration::from_millis(1));
+        assert_eq!(gate.current_limit(), 1);
+        // Same-config refresh (per-page get_gate) must not undo throttle.
+        gate.set_limit(2);
+        assert_eq!(gate.current_limit(), 1);
+        // Raised config applies immediately.
+        gate.set_limit(6);
+        assert_eq!(gate.current_limit(), 6);
+        // Lowered config only clamps the ceiling (12), limit stays 6.
+        gate.set_limit(3);
+        assert_eq!(gate.current_limit(), 6);
     }
 
     #[test]

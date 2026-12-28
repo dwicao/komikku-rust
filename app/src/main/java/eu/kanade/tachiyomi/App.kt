@@ -78,6 +78,7 @@ import exh.log.xLogD
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.launch
 import logcat.AndroidLogcatLogger
 import logcat.LogPriority
 import logcat.LogcatLogger
@@ -218,7 +219,11 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
         setAppCompatDelegateThemeMode(Injekt.get<UiPreferences>().themeMode.get())
 
         // KMK -->
-        MangaCoverMetadata.load()
+        // Deferred off the startup path: load() parses the persisted
+        // cover ratios/colors (a SharedPreferences read). The maps are
+        // ConcurrentHashMaps and savePrefs() guards on load completion,
+        // so racing first-frame cover rendering is safe.
+        scope.launch(Dispatchers.IO) { MangaCoverMetadata.load() }
         // KMK <--
 
         // Updates widget update
@@ -257,11 +262,6 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
         return ImageLoader.Builder(this).apply {
             val callFactoryLazy = lazy { Injekt.get<NetworkHelper>().client }
             components {
-                // KMK -->
-                // Opt-in Rust page fetcher; declines every request that did
-                // not set the rustPageFetch extra, leaving OkHttp default.
-                add(eu.kanade.tachiyomi.data.coil.RustPageFetcher.Factory())
-                // KMK <--
                 // NetworkFetcher.Factory
                 add(OkHttpNetworkFetcherFactory(callFactoryLazy::value))
                 // Decoder.Factory
@@ -330,15 +330,20 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
     override fun getPackageName(): String {
         try {
             // Override the value passed as X-Requested-With in WebView requests
-            val stackTrace = Thread.currentThread().stackTrace
             // KMK -->
-            val chromiumClasses = setOf("org.chromium.base.buildinfo", "org.chromium.base.apkinfo")
-            val chromiumMethods = setOf("getall", "getpackagename", "<init>")
-            // KMK <--
+            // Hot path (the framework calls this constantly): allocation-free
+            // comparisons instead of lowercase() + setOf() per call.
+            // Semantics identical to upstream (mihonapp/mihon#3678).
+            val stackTrace = Thread.currentThread().stackTrace
             val isChromiumCall = stackTrace.any { trace ->
-                trace.className.lowercase() in chromiumClasses &&
-                    trace.methodName.lowercase() in chromiumMethods
+                val className = trace.className
+                (className.equals("org.chromium.base.buildinfo", ignoreCase = true) ||
+                    className.equals("org.chromium.base.apkinfo", ignoreCase = true)) &&
+                    (trace.methodName.equals("getAll", ignoreCase = true) ||
+                        trace.methodName.equals("getPackageName", ignoreCase = true) ||
+                        trace.methodName == "<init>")
             }
+            // KMK <--
 
             if (isChromiumCall) return WebViewUtil.spoofedPackageName(applicationContext)
         } catch (_: Exception) {
@@ -413,7 +418,13 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
         )
 
         xLogD("Application booting...")
-        xLogD(CrashLogUtil(applicationContext).getDebugInfo())
+        // KMK -->
+        // getDebugInfo() eagerly pulls ExtensionManager and
+        // WebView.getCurrentWebViewPackage(); only pay it when logging.
+        if (BuildConfig.DEBUG) {
+            xLogD(CrashLogUtil(applicationContext).getDebugInfo())
+        }
+        // KMK <--
     }
 
     private inner class DisableIncognitoReceiver : BroadcastReceiver() {

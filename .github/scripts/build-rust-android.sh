@@ -46,12 +46,12 @@ build_target() {
   local env_target_upper
   env_target_upper="$(printf '%s' "$env_target" | tr '[:lower:]' '[:upper:]')"
   echo "=== Building $target -> jniLibs/$abi ==="
-  # shellcheck disable=SC1003
+  # shellcheck disable=SC1003,SC2086
   env \
     "CARGO_TARGET_${env_target_upper}_LINKER=$TOOLCHAIN/bin/$clang" \
     "CC_${env_target}=$TOOLCHAIN/bin/$clang" \
     "AR_${env_target}=$TOOLCHAIN/bin/llvm-ar" \
-    cargo build --release --target "$target" \
+    cargo build --release $LOCKED_FLAG --target "$target" \
       --manifest-path rust/crates/komikku-downloader/Cargo.toml
   mkdir -p "app/src/main/jniLibs/$abi"
   # Workspace builds put artifacts in the workspace target dir (rust/target).
@@ -69,10 +69,23 @@ contains_abi() {
     *) return 1 ;;
   esac
 }
-contains_abi arm64-v8a && build_target aarch64-linux-android arm64-v8a aarch64-linux-android21-clang || true
-contains_abi armeabi-v7a && build_target armv7-linux-androideabi armeabi-v7a armv7a-linux-androideabi21-clang || true
-contains_abi x86 && build_target i686-linux-android x86 i686-linux-android21-clang || true
-contains_abi x86_64 && build_target x86_64-linux-android x86_64 x86_64-linux-android21-clang || true
+# Fail fast: a failed cargo build must fail the CI job (the previous
+# `contains_abi X && build_target ... || true` shape swallowed build
+# errors and shipped stale .so files). NDK clang wrappers target API 26
+# to match minSdk 26 instead of the old API 21.
+LOCKED_FLAG=""
+if [ "${CARGO_LOCKED:-}" = "1" ]; then
+  LOCKED_FLAG="--locked"
+fi
+build_one() {
+  if contains_abi "$1"; then
+    build_target "$2" "$3" "$4"
+  fi
+}
+build_one arm64-v8a aarch64-linux-android arm64-v8a aarch64-linux-android26-clang
+build_one armeabi-v7a armv7-linux-androideabi armeabi-v7a armv7a-linux-androideabi26-clang
+build_one x86 i686-linux-android x86 i686-linux-android26-clang
+build_one x86_64 x86_64-linux-android x86_64 x86_64-linux-android26-clang
 # KMK <--
 
 echo "=== Built native libraries ==="

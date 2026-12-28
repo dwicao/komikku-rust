@@ -73,6 +73,17 @@ class SyncChaptersWithSource(
 
         val dbChapters = getChaptersByMangaId.await(manga.id)
 
+        // KMK -->
+        // O(1) URL lookups in the sync loop below (was a nested find per
+        // chapter: O(N x M) on big libraries), plus one batch Rust
+        // chapter-number parse for the whole sync (null = per-item path).
+        val dbChaptersByUrl = dbChapters.associateBy { it.url }
+        val recognizedNumbers = ChapterRecognition.parseChapterNumbers(
+            manga.title,
+            sourceChapters.map { it.name to it.chapterNumber },
+        )
+        // KMK <--
+
         val newChapters = mutableListOf<Chapter>()
         val updatedChapters = mutableListOf<Chapter>()
         // KMK -->
@@ -95,7 +106,7 @@ class SyncChaptersWithSource(
         // to a higher value than newer chapters
         var maxSeenUploadDate = 0L
 
-        for (sourceChapter in sourceChapters) {
+        for ((sourceIndex, sourceChapter) in sourceChapters.withIndex()) {
             var chapter = sourceChapter
 
             // Update metadata from source if necessary.
@@ -107,14 +118,17 @@ class SyncChaptersWithSource(
             }
 
             // Recognize chapter number for the chapter.
-            val chapterNumber = ChapterRecognition.parseChapterNumber(
-                manga.title,
-                chapter.name,
-                chapter.chapterNumber,
-            )
+            // KMK -->
+            val chapterNumber = recognizedNumbers?.getOrNull(sourceIndex)
+                ?: ChapterRecognition.parseChapterNumber(
+                    manga.title,
+                    chapter.name,
+                    chapter.chapterNumber,
+                )
+            // KMK <--
             chapter = chapter.copy(chapterNumber = chapterNumber)
 
-            val dbChapter = dbChapters.find { it.url == chapter.url }
+            val dbChapter = dbChaptersByUrl[chapter.url] // KMK: O(1) lookup (was dbChapters.find { it.url == chapter.url })
 
             if (dbChapter == null) {
                 val toAddChapter = if (chapter.dateUpload == 0L) {

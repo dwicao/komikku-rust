@@ -23,6 +23,7 @@ import coil3.asDrawable
 import coil3.dispose
 import coil3.imageLoader
 import coil3.request.CachePolicy
+import coil3.request.Disposable
 import coil3.request.ImageRequest
 import coil3.request.allowHardware
 import coil3.request.crossfade
@@ -67,6 +68,13 @@ open class ReaderPageImageView @JvmOverloads constructor(
     }
 
     private var pageView: View? = null
+
+    // KMK -->
+    // In-flight Coil request (webtoon/animated paths): retained so
+    // recycle() can cancel it instead of leaving decoder threads
+    // running for a page the user already scrolled past.
+    private var coilDisposable: Disposable? = null
+    // KMK <--
 
     private var config: Config? = null
 
@@ -175,12 +183,18 @@ open class ReaderPageImageView @JvmOverloads constructor(
         }
     }
 
-    fun recycle() = pageView?.let {
-        when (it) {
-            is SubsamplingScaleImageView -> it.recycle()
-            is AppCompatImageView -> it.dispose()
+    fun recycle() {
+        // KMK -->
+        coilDisposable?.dispose()
+        coilDisposable = null
+        // KMK <--
+        pageView?.let {
+            when (it) {
+                is SubsamplingScaleImageView -> it.recycle()
+                is AppCompatImageView -> it.dispose()
+            }
+            it.isVisible = false
         }
-        it.isVisible = false
     }
 
     /**
@@ -374,7 +388,12 @@ open class ReaderPageImageView @JvmOverloads constructor(
                     .customDecoder(true)
                     .crossfade(false)
                     .build()
-                    .let(context.imageLoader::enqueue)
+                    // KMK -->
+                    .also { request ->
+                        coilDisposable?.dispose()
+                        coilDisposable = context.imageLoader.enqueue(request)
+                    }
+                    // KMK <--
             }
             else -> {
                 throw IllegalArgumentException("Not implemented for class ${data::class.simpleName}")
@@ -452,7 +471,10 @@ open class ReaderPageImageView @JvmOverloads constructor(
             .allowHardware(false) // Disable hardware bitmaps for GIFs
             // KMK <--
             .build()
-        context.imageLoader.enqueue(request)
+        // KMK -->
+        coilDisposable?.dispose()
+        coilDisposable = context.imageLoader.enqueue(request)
+        // KMK <--
     }
 
     private fun Int.getSystemScaledDuration(): Int {

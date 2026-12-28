@@ -1,19 +1,5 @@
 name: PR build check
 on:
-  #  push:
-  #    branches:
-  #      - develop
-  #    paths-ignore:
-  #      - '**.md'
-  pull_request:
-    paths:
-      - '**'
-      - '!**.md'
-      - '!i18n-kmk/src/commonMain/moko-resources/**/strings.xml'
-      - '!i18n-kmk/src/commonMain/moko-resources/**/plurals.xml'
-      - 'i18n-kmk/src/commonMain/moko-resources/base/strings.xml'
-      - 'i18n-kmk/src/commonMain/moko-resources/base/plurals.xml'
-  # Dispatch or Manual triggers
   workflow_dispatch:
 
 concurrency:

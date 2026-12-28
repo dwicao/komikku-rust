@@ -136,10 +136,14 @@ class MangaCoverFetcher(
         val requestedHeight = options.size.height.pxOrElse { Int.MAX_VALUE }
         val requested = maxOf(requestedWidth, requestedHeight)
         if (requested <= 0 || requested > 1024) return null
-        val thumb = File(file.parentFile, file.name + ".rustthumb.jpg")
+        val thumb = File(file.parentFile, file.name + CoverCache.RUST_THUMB_SUFFIX)
         // Pure disk check first: an existing thumbnail never needs JNI
-        // (nor even the native library) to be served.
-        if (thumb.exists() && thumb.length() > 0) return thumb
+        // (nor even the native library) to be served — but only while
+        // it is at least as new as the source cover, so a refreshed
+        // cover never keeps serving its stale thumbnail.
+        if (thumb.exists() && thumb.length() > 0 && thumb.lastModified() >= file.lastModified()) {
+            return thumb
+        }
         if (!RustDownloader.isAvailable) return null
         return try {
             if (RustDownloader.makeThumbnail(file.absolutePath, thumb.absolutePath, 640, 640)) {

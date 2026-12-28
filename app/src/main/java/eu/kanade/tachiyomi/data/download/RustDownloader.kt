@@ -4,8 +4,6 @@ import logcat.LogPriority
 import org.json.JSONArray
 import org.json.JSONObject
 import tachiyomi.core.common.util.system.logcat
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -77,6 +75,23 @@ object RustDownloader {
         logcat { "rust hits: $snapshot" }
     }
 
+    // KMK -->
+    private val lastHitLogMs = AtomicLong(0)
+
+    /**
+     * Batch-level (at most once a minute) flush of the hit counters so
+     * archive/reader/thumbnail/search/diff activity is visible in
+     * logcat even when no bulk download runs in between. Never per page.
+     */
+    private fun logHitCountersThrottled() {
+        val now = System.currentTimeMillis()
+        val last = lastHitLogMs.get()
+        if (now - last >= 60_000 && lastHitLogMs.compareAndSet(last, now)) {
+            logHitCounters()
+        }
+    }
+    // KMK <--
+
     // KMK <--
 
     fun requestStop(stop: Boolean) {
@@ -132,7 +147,14 @@ object RustDownloader {
         if (!isAvailable) return false
         return try {
             val raw = nativeArchiveDir(dir, outCbz) ?: return false
-            JSONObject(raw).optBoolean("ok", false)
+            val ok = JSONObject(raw).optBoolean("ok", false)
+            if (ok) {
+                // KMK -->
+                hit("archiveDir")
+                logHitCountersThrottled()
+                // KMK <--
+            }
+            ok
         } catch (e: Throwable) {
             logcat(LogPriority.ERROR, e)
             false
@@ -164,6 +186,9 @@ object RustDownloader {
         // KMK -->
         diffChapterUrlsBinary(existing, fetched)?.let {
             hit("diff.binary")
+            // KMK -->
+            logHitCountersThrottled()
+            // KMK <--
             return it
         }
         // KMK <--
@@ -266,6 +291,9 @@ object RustDownloader {
                 return null
             }
             hit("readerFetch")
+            // KMK -->
+            logHitCountersThrottled()
+            // KMK <--
             result
         } catch (e: Throwable) {
             logcat(LogPriority.ERROR, e)
@@ -399,7 +427,12 @@ object RustDownloader {
     fun verifyCbz(path: String): JSONObject? {
         if (!isAvailable) return null
         return try {
-            nativeVerifyCbz(path)?.let { JSONObject(it) }
+            nativeVerifyCbz(path)?.let { JSONObject(it) }?.also {
+                // KMK -->
+                hit("verifyCbz")
+                logHitCountersThrottled()
+                // KMK <--
+            }
         } catch (e: Throwable) {
             logcat(LogPriority.ERROR, e)
             null
@@ -416,7 +449,12 @@ object RustDownloader {
         return try {
             val raw = nativeMakeThumbnail(srcPath, dstPath, maxWidth, maxHeight) ?: return false
             val ok = JSONObject(raw).optBoolean("ok", false)
-            if (ok) hit("coverThumbnail")
+            if (ok) {
+                hit("coverThumbnail")
+                // KMK -->
+                logHitCountersThrottled()
+                // KMK <--
+            }
             ok
         } catch (e: Throwable) {
             logcat(LogPriority.ERROR, e)
@@ -482,14 +520,20 @@ object RustDownloader {
 
         fun u32(): Int? {
             if (pos + 4 > bytes.size) return null
-            val value = ByteBuffer.wrap(bytes, pos, 4).order(ByteOrder.LITTLE_ENDIAN).int
+            var value = 0
+            for (i in 0..3) {
+                value = value or ((bytes[pos + i].toInt() and 0xFF) shl (i * 8))
+            }
             pos += 4
             return value
         }
 
         fun i64(): Long? {
             if (pos + 8 > bytes.size) return null
-            val value = ByteBuffer.wrap(bytes, pos, 8).order(ByteOrder.LITTLE_ENDIAN).long
+            var value = 0L
+            for (i in 0..7) {
+                value = value or ((bytes[pos + i].toLong() and 0xFF) shl (i * 8))
+            }
             pos += 8
             return value
         }
@@ -503,12 +547,7 @@ object RustDownloader {
             return value
         }
 
-        fun f64(): Double? {
-            if (pos + 8 > bytes.size) return null
-            val value = ByteBuffer.wrap(bytes, pos, 8).order(ByteOrder.LITTLE_ENDIAN).double
-            pos += 8
-            return value
-        }
+        fun f64(): Double? = i64()?.let { java.lang.Double.longBitsToDouble(it) }
 
         fun string(): String? {
             val len = u32() ?: return null
@@ -578,7 +617,12 @@ object RustDownloader {
     fun libIndexSearch(payload: ByteArray): List<Long>? {
         if (!isAvailable) return null
         return try {
-            nativeLibIndexSearch(payload)?.toList()
+            nativeLibIndexSearch(payload)?.toList()?.also {
+                // KMK -->
+                hit("libIndexSearch")
+                logHitCountersThrottled()
+                // KMK <--
+            }
         } catch (e: Throwable) {
             logcat(LogPriority.ERROR, e)
             null

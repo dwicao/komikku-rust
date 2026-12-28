@@ -309,9 +309,11 @@ internal class HttpPageLoader(
     private fun tryLoadPageWithRust(page: ReaderPage, imageUrl: String): Boolean {
         val cacheFile = chapterCache.getImageFile(imageUrl)
         val parent = cacheFile.parentFile ?: return false
-        // Stable per-URL anchor file: a later conditional request can
-        // answer 304 against its validators only while this file exists.
-        // Rust overwrites it via tmp+rename on every successful fetch.
+        // Staging file only: Rust writes it via tmp+rename, we commit it
+        // into the DiskLruCache below, then delete it in `finally`.
+        // (It used to double as the conditional-request anchor; the
+        // shared ETag cache now gates validators on the committed copy
+        // instead, so keeping the staging file alive only leaked disk.)
         val tmpFile = File(parent, "rustfetch-${imageUrl.hashCode()}.bin")
         val etagCacheFile = File(parent, "rust_reader_etag.tsv")
         return try {
@@ -352,6 +354,8 @@ internal class HttpPageLoader(
         } catch (e: Throwable) {
             if (e is CancellationException) throw e
             false
+        } finally {
+            tmpFile.delete()
         }
     }
     // KMK <--

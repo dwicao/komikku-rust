@@ -781,7 +781,13 @@ class MainActivity : BaseActivity() {
 }
 
 // Splash screen
-private const val SPLASH_MIN_DURATION = 500 // ms
+// KMK -->
+// No artificial floor: the keep-on-screen condition still holds the
+// splash while !ready (up to SPLASH_MAX_DURATION), and the exit
+// animation plays from there. The old 500 ms minimum only delayed
+// first frame on every cold start.
+// KMK <--
+private const val SPLASH_MIN_DURATION = 0 // ms
 private const val SPLASH_MAX_DURATION = 5000 // ms
 private const val SPLASH_EXIT_ANIM_DURATION = 400L // ms
 

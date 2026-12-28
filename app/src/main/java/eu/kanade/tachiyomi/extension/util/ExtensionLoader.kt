@@ -15,6 +15,7 @@ import eu.kanade.tachiyomi.source.SourceFactory
 import eu.kanade.tachiyomi.util.lang.Hash
 import eu.kanade.tachiyomi.util.storage.copyAndSetReadOnlyTo
 import eu.kanade.tachiyomi.util.system.ChildFirstPathClassLoader
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
@@ -191,12 +192,16 @@ internal object ExtensionLoader {
         if (extPkgs.isEmpty()) return emptyList()
 
         // Load each extension concurrently and wait for completion
-        return runBlocking {
+        // KMK -->
+        // Extension loading does PackageManager + DexClassLoader work;
+        // runBlocking on the caller's (often Main) thread stalls startup.
+        return runBlocking(Dispatchers.IO) {
+            // KMK <--
             // KMK -->
             val extStores = getExtensionStores.get()
             // KMK <--
             val deferred = extPkgs.map {
-                async {
+                async(Dispatchers.IO) {
                     loadExtension(
                         context,
                         it,

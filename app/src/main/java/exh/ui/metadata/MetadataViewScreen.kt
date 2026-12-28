@@ -112,9 +112,12 @@ class MetadataViewScreen(
         }
 
         // KMK -->
+        // KMK -->
         TachiyomiTheme(
-            seedColor = seedColor?.let { Color(seedColor) }.takeIf { screenModel.themeCoverBased },
+            seedColor = seedColor?.let { Color(seedColor) },
+            coverBased = screenModel.themeCoverBased,
         ) {
+            // KMK <--
             // KMK <--
             content()
         }

@@ -45,23 +45,6 @@ val Options.customDecoder: Boolean
 private val customDecoderKey = Extras.Key(default = false)
 
 // KMK -->
-fun ImageRequest.Builder.rustPageFetch(enable: Boolean, headersJson: String = "[]") = apply {
-    extras[rustPageFetchKey] = enable
-    extras[rustPageFetchHeadersKey] = headersJson
-}
-
-val Options.rustPageFetchEnabled: Boolean
-    get() = getExtra(rustPageFetchKey)
-
-val Options.rustPageFetchHeaders: String
-    get() = getExtra(rustPageFetchHeadersKey)
-
-private val rustPageFetchKey = Extras.Key(default = false)
-
-private val rustPageFetchHeadersKey = Extras.Key(default = "[]")
-// KMK <--
-
-// KMK -->
 /**
  * Calculate the best [Palette.Swatch] from [Palette]
  * @author Jays2Kings

@@ -1,5 +1,7 @@
 package tachiyomi.domain.chapter.service
 
+import android.util.Log
+
 // KMK -->
 /**
  * JNI bridge to the Rust domain crate (`komikku-domain` in
@@ -14,14 +16,55 @@ package tachiyomi.domain.chapter.service
  */
 object RustChapterRecognition {
 
+    private const val TAG = "komikku-rust"
+
+    // KMK -->
+    @Volatile
+    private var batchHits = 0
+    // KMK <--
+
     val isAvailable: Boolean by lazy {
         try {
             System.loadLibrary("komikku_downloader")
+            // KMK -->
+            Log.i(TAG, "rust: libkomikku_downloader loaded (domain bridge)")
+            // KMK <--
             true
         } catch (e: Throwable) {
+            // KMK -->
+            Log.w(TAG, "rust: libkomikku_downloader unavailable in domain bridge; Kotlin parser authoritative", e)
+            // KMK <--
             false
         }
     }
+
+    // KMK -->
+    /**
+     * Batch chapter-number parsing for a whole sync: one JNI crossing
+     * (binary request in, primitive `double[]` out) for every chapter
+     * instead of one call per chapter. Returns values aligned with
+     * [chapters] `name to knownNumber` pairs, or null when Rust is
+     * unavailable/misaligned so callers keep the per-item path.
+     */
+    fun parseChapterNumbers(
+        mangaTitle: String,
+        chapters: List<Pair<String, Double?>>,
+    ): DoubleArray? {
+        if (!isAvailable || chapters.isEmpty()) return null
+        return try {
+            val payload = BinaryCodec.writeChapterParseRequest(
+                chapters.map { (name, known) -> Triple(mangaTitle, name, known) },
+            )
+            val values = nativeParseChapterNumbersBinary(payload) ?: return null
+            if (values.size != chapters.size) return null
+            batchHits++
+            Log.i(TAG, "rust hits: chapterParseBatch=$batchHits (${chapters.size} chapters)")
+            values
+        } catch (e: Throwable) {
+            null
+        }
+    }
+    // KMK <--
 
     fun parseChapterNumber(mangaTitle: String, chapterName: String, chapterNumber: Double?): Double? {
         if (!isAvailable) return null

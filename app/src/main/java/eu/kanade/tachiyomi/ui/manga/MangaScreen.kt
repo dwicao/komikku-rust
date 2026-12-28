@@ -208,9 +208,12 @@ class MangaScreen(
         }
 
         val seedColor = successState.seedColor
+        // KMK -->
         TachiyomiTheme(
-            seedColor = seedColor.takeIf { screenModel.themeCoverBased },
+            seedColor = seedColor,
+            coverBased = screenModel.themeCoverBased,
         ) {
+            // KMK <--
             content()
         }
 

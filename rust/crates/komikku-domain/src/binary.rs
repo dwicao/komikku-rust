@@ -62,7 +62,12 @@ impl Writer {
             bytes.len() <= u32::MAX as usize,
             "binary codec string exceeds u32 length"
         );
-        let take = bytes.len().min(u32::MAX as usize);
+        // Clamp on a char boundary so a (practically unreachable) cap
+        // hit can never split a multi-byte codepoint mid-sequence.
+        let mut take = bytes.len().min(u32::MAX as usize);
+        while take > 0 && !value.is_char_boundary(take) {
+            take -= 1;
+        }
         self.u32(take as u32);
         self.buf.extend_from_slice(&bytes[..take]);
     }
