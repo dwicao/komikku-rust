@@ -1,0 +1,10 @@
+[package]
+name = "komikku-network"
+version = "1.0.0"
+edition = "2021"
+description = "Network scheduling primitives for Komikku's Rust engine: per-host adaptive concurrency gates with token-bucket rate limiting, classified jittered backoff helpers, an on-disk ETag/Last-Modified cache, and chapter-list diffing for the library update checker."
+license = "Apache-2.0"
+
+[dependencies]
+komikku-core = { path = "../komikku-core" }
+tokio = { version = "1", features = ["time"] }

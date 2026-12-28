@@ -25,14 +25,21 @@
 //! waiting for a gate, backing off, and streaming, so pause/stop stay
 //! responsive even though the JNI call itself blocks a Kotlin IO thread.
 //!
+//! This crate also hosts the JNI entry points for `komikku-archive`
+//! (CBZ write/verify), `komikku-image` (header probes), `komikku-backup`
+//! (gzip/protobuf validation), `komikku-domain` (batch chapter parsing)
+//! and chapter diffs — all coarse-grained (paths/JSON in, small JSON out),
+//! never per-page byte payloads across JNI.
+//!
 //! Built by GitHub CI for every Android ABI (see
 //! `.github/scripts/build-rust-android.sh`); never built locally.
 
+use komikku_network::{backoff, host_of, HostGate};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::task::JoinSet;
 
@@ -48,6 +55,7 @@ fn is_stopped() -> bool {
     cancellation().is_cancelled()
 }
 /// Per-host gates, shared across all concurrent chapter calls in the process.
+/// The gate implementation itself lives in `komikku-network` (Phase 4).
 static HOSTS: OnceLock<Mutex<HashMap<String, Arc<HostGate>>>> = OnceLock::new();
 /// Global in-flight semaphore, created from the first call's `global_limit`.
 static GLOBAL_SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
@@ -77,6 +85,10 @@ struct Manifest {
     rate_per_host_per_sec: f64,
     #[serde(default = "default_max_attempts")]
     max_attempts: usize,
+    /// Optional path of the shared ETag/Last-Modified cache file. Empty
+    /// (the old manifest shape) disables conditional requests entirely.
+    #[serde(default)]
+    etag_cache_path: String,
     #[serde(default)]
     chapters: Vec<ChapterJob>,
 }
@@ -130,122 +142,11 @@ struct Config {
     per_host_limit: usize,
     rate_per_host_per_sec: f64,
     max_attempts: usize,
+    etag_cache: Option<Arc<Mutex<komikku_network::ETagCache>>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Per-host adaptive gate: concurrency limit + token bucket + cooldown.
-///
-/// Implemented with a short polling loop instead of `Notify` on purpose:
-/// the loop also polls the global stop flag, so waiting tasks notice a
-/// Kotlin pause within ~100 ms. At the concurrency levels used here
-/// (tens of waiters) the polling cost is negligible.
-struct HostGate {
-    inner: Mutex<HostInner>,
-}
-
-struct HostInner {
-    inflight: usize,
-    limit: usize,
-    max_limit: usize,
-    tokens: f64,
-    burst: f64,
-    /// Refill rate per second; `f64::INFINITY` means unlimited.
-    rate: f64,
-    last_refill: Instant,
-    cooldown_until: Instant,
-    successes: usize,
-}
-
-impl HostGate {
-    fn new(initial_limit: usize, rate_per_sec: f64) -> Self {
-        let limit = initial_limit.max(1);
-        let rate = if rate_per_sec > 0.0 && rate_per_sec.is_finite() {
-            rate_per_sec
-        } else {
-            f64::INFINITY
-        };
-        let burst = rate.clamp(1.0, 64.0);
-        Self {
-            inner: Mutex::new(HostInner {
-                inflight: 0,
-                limit,
-                max_limit: (limit * 4).clamp(limit, 16),
-                tokens: burst,
-                burst,
-                rate,
-                last_refill: Instant::now(),
-                cooldown_until: Instant::now(),
-                successes: 0,
-            }),
-        }
-    }
-
-    /// Waits until a request may start. Returns `false` when stopped.
-    async fn acquire(&self) -> bool {
-        loop {
-            if is_stopped() {
-                return false;
-            }
-            let wait = {
-                let mut g = lock(&self.inner);
-                let now = Instant::now();
-                let elapsed = now.duration_since(g.last_refill).as_secs_f64();
-                g.last_refill = now;
-                if g.rate.is_finite() {
-                    g.tokens = (g.tokens + elapsed * g.rate).min(g.burst);
-                }
-                if now < g.cooldown_until {
-                    g.cooldown_until.duration_since(now)
-                } else if g.inflight < g.limit && g.tokens >= 1.0 {
-                    g.inflight += 1;
-                    if g.rate.is_finite() {
-                        g.tokens -= 1.0;
-                    }
-                    return true;
-                } else if g.inflight >= g.limit {
-                    Duration::from_millis(15)
-                } else {
-                    // Waiting for one token to refill.
-                    let deficit = (1.0 - g.tokens).max(0.0);
-                    Duration::from_secs_f64((deficit / g.rate).clamp(0.005, 0.25))
-                }
-            };
-            tokio::time::sleep(wait.min(Duration::from_millis(100))).await;
-        }
-    }
-
-    fn on_success(&self) {
-        let mut g = lock(&self.inner);
-        g.inflight = g.inflight.saturating_sub(1);
-        g.successes += 1;
-        // Additive increase: slowly probe for more concurrency after a
-        // sustained run of successes, never above the configured ceiling.
-        if g.successes % 25 == 0 && g.limit < g.max_limit {
-            g.limit += 1;
-        }
-    }
-
-    /// Server asked us to slow down: shrink the limit and pause this host.
-    /// Other hosts are untouched, so one throttled source cannot stall or
-    /// poison the rest of a bulk download.
-    fn on_throttled(&self, cooldown: Duration) {
-        let mut g = lock(&self.inner);
-        g.inflight = g.inflight.saturating_sub(1);
-        g.limit = (g.limit / 2).max(1);
-        g.successes = 0;
-        let until = Instant::now() + cooldown;
-        if until > g.cooldown_until {
-            g.cooldown_until = until;
-        }
-    }
-
-    fn on_failure(&self) {
-        let mut g = lock(&self.inner);
-        g.inflight = g.inflight.saturating_sub(1);
-    }
 }
 
 fn get_gate(host: &str, initial_limit: usize, rate_per_sec: f64) -> Arc<HostGate> {
@@ -256,56 +157,11 @@ fn get_gate(host: &str, initial_limit: usize, rate_per_sec: f64) -> Arc<HostGate
         .clone()
 }
 
-/// Extracts the rate-limit key from a URL: lower-cased host without port
-/// or userinfo. Deliberately forgiving; it only has to group pages that
-/// hit the same server together consistently.
-fn host_of(url: &str) -> String {
-    let after_scheme = url.split("://").nth(1).unwrap_or(url);
-    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if host_port.starts_with('[') {
-        // IPv6 literal: keep the bracketed part as the key.
-        match host_port.find(']') {
-            Some(end) => &host_port[..=end],
-            None => host_port,
-        }
-    } else {
-        host_port.split(':').next().unwrap_or(host_port)
-    };
-    host.to_ascii_lowercase()
-}
-
-fn rand_below(n: u64) -> u64 {
-    if n == 0 {
-        return 0;
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    nanos % n
-}
-
-/// Delay before the next attempt. `Retry-After` (delta-seconds) wins and
-/// is honoured almost exactly; otherwise equal-jitter exponential backoff
-/// capped at 30 s, so many pages throttled by the same response do not
-/// retry in lockstep.
-fn backoff(attempt: u32, retry_after: Option<Duration>) -> Duration {
-    if let Some(after) = retry_after {
-        return after + Duration::from_millis(rand_below(250));
-    }
-    let cap_ms = (1000u64 << attempt.min(5)).min(30_000);
-    let half = cap_ms / 2;
-    Duration::from_millis(half + rand_below(half + 1))
-}
-
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    let value = headers.get(reqwest::header::RETRY_AFTER)?;
-    let text = value.to_str().ok()?.trim();
     // Only the delta-seconds form is parsed; the HTTP-date form falls back
     // to jittered backoff, which is still a safe reaction to throttling.
-    let secs: u64 = text.parse().ok()?;
-    Some(Duration::from_secs(secs.min(300)))
+    let text = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    komikku_network::parse_retry_after_secs(text)
 }
 
 fn sniff_extension(bytes: &[u8]) -> Option<&'static str> {
@@ -475,7 +331,7 @@ async fn download_page(
             config.per_host_limit,
             config.rate_per_host_per_sec,
         );
-        if !gate.acquire().await {
+        if !gate.acquire(cancellation()).await {
             return stopped();
         }
         // Global permit, acquired with a stop-aware wait: a paused engine
@@ -501,6 +357,28 @@ async fn download_page(
         };
 
         let mut builder = client.get(&page.url);
+        // Conditional request from the shared validator cache (Phase 4):
+        // a 304 saves the whole page body; validators are refreshed below
+        // on every 200 response and persisted once per batch in `run`.
+        if let Some(cache) = &config.etag_cache {
+            let validators = lock(cache)
+                .get(&page.url)
+                .map(|(etag, last_modified)| (etag.to_string(), last_modified.to_string()));
+            if let Some((etag, last_modified)) = validators {
+                if !etag.is_empty() {
+                    if let Ok(value) = reqwest::header::HeaderValue::from_bytes(etag.as_bytes()) {
+                        builder = builder.header(reqwest::header::IF_NONE_MATCH, value);
+                    }
+                }
+                if !last_modified.is_empty() {
+                    if let Ok(value) =
+                        reqwest::header::HeaderValue::from_bytes(last_modified.as_bytes())
+                    {
+                        builder = builder.header(reqwest::header::IF_MODIFIED_SINCE, value);
+                    }
+                }
+            }
+        }
         for (name, value) in &page.headers {
             if let (Ok(name), Ok(value)) = (
                 reqwest::header::HeaderName::from_bytes(name.as_bytes()),
@@ -519,6 +397,16 @@ async fn download_page(
                     let content_type = response
                         .headers()
                         .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
+                    let resp_etag = response
+                        .headers()
+                        .get(reqwest::header::ETAG)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
+                    let resp_last_modified = response
+                        .headers()
+                        .get(reqwest::header::LAST_MODIFIED)
                         .and_then(|v| v.to_str().ok())
                         .map(|s| s.to_string());
                     let tmp_path = dir.join(format!("{}.tmp", page.filename));
@@ -576,6 +464,13 @@ async fn download_page(
                                     match tokio::fs::rename(&tmp_path, &final_path).await {
                                         Ok(()) => {
                                             gate.on_success();
+                                            if let Some(cache) = &config.etag_cache {
+                                                lock(cache).put(
+                                                    &page.url,
+                                                    resp_etag.as_deref().unwrap_or(""),
+                                                    resp_last_modified.as_deref().unwrap_or(""),
+                                                );
+                                            }
                                             return PageOutcome {
                                                 chapter_id: chapter_id.clone(),
                                                 index: page.index,
@@ -600,6 +495,24 @@ async fn download_page(
                 } else {
                     let code = status.as_u16();
                     let retry_after = parse_retry_after(response.headers());
+                    if code == 304 {
+                        // Conditional request matched. Only usable when the
+                        // page bytes are already on disk (e.g. another task
+                        // or chapter fetched the same URL first); otherwise
+                        // there is nothing to show, so fail this page fast
+                        // instead of pretending it downloaded.
+                        let dir_text = dir.to_str().unwrap_or("");
+                        if existing_bases(dir_text).contains(&page.filename) {
+                            gate.on_success();
+                            return PageOutcome {
+                                chapter_id: chapter_id.clone(),
+                                index: page.index,
+                                result: PageResult::Done,
+                            };
+                        }
+                        gate.on_failure();
+                        return failed("HTTP 304 without local copy".to_string());
+                    }
                     // Retryable: throttling and server/transient conditions.
                     // Everything else (404, 410, other 4xx) fails fast.
                     if code == 429 || code == 503 || code == 408 || (500..600).contains(&code) {
@@ -657,10 +570,18 @@ async fn run(manifest_path: &str, progress_path: &str) -> String {
             Arc::new(tokio::sync::Semaphore::new(manifest.global_limit.max(1)))
         })
         .clone();
+    let etag_cache = if manifest.etag_cache_path.is_empty() {
+        None
+    } else {
+        Some(Arc::new(Mutex::new(komikku_network::ETagCache::load(Path::new(
+            &manifest.etag_cache_path,
+        )))))
+    };
     let config = Arc::new(Config {
         per_host_limit: manifest.per_host_limit,
         rate_per_host_per_sec: manifest.rate_per_host_per_sec,
         max_attempts: manifest.max_attempts,
+        etag_cache,
     });
 
     let mut progress = Progress::default();
@@ -731,6 +652,10 @@ async fn run(manifest_path: &str, progress_path: &str) -> String {
     if is_stopped() {
         progress.stopped = true;
     }
+    // Persist validators once per batch (atomic tmp+rename inside save).
+    if let Some(cache) = &config.etag_cache {
+        lock(cache).save(Path::new(&manifest.etag_cache_path));
+    }
     write_progress(progress_path, &progress);
     serde_json::to_string(&progress).unwrap_or_else(|_| "{}".to_string())
 }
@@ -742,8 +667,12 @@ async fn run(manifest_path: &str, progress_path: &str) -> String {
 pub fn download_manifest(manifest_path: &str, progress_path: &str) -> String {
     komikku_core::init_logging();
     log::info!("rust download batch starting: manifest={manifest_path}");
+    let started = Instant::now();
     let result = komikku_core::shared_runtime().block_on(run(manifest_path, progress_path));
-    log::info!("rust download batch finished");
+    log::info!(
+        "rust download batch finished in {} ms",
+        started.elapsed().as_millis()
+    );
     result
 }
 
@@ -794,6 +723,199 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nat
     } else {
         cancellation().reset();
     }
+}
+
+fn jni_string_arg(env: &mut JNIEnv<'_>, value: &JString<'_>) -> String {
+    env.get_string(value)
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn jni_string_result(env: &mut JNIEnv<'_>, output: String) -> jstring {
+    match env.new_string(output) {
+        Ok(s) => s.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+const JNI_PANIC_JSON: &str = "{\"ok\":false,\"error\":\"panic\"}";
+
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeProbeImage(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    path: JString<'_>,
+) -> jstring {
+    let path = jni_string_arg(&mut env, &path);
+    let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match komikku_image::probe_path(Path::new(&path)) {
+            Some(info) => {
+                let plan = komikku_image::plan_split(
+                    &info,
+                    komikku_image::DEFAULT_OPTIMAL_PART_HEIGHT,
+                );
+                serde_json::json!({
+                    "ok": true,
+                    "format": info.format,
+                    "width": info.width,
+                    "height": info.height,
+                    "animated": info.animated,
+                    "needs_split": plan.needs_split,
+                    "suggested_parts": plan.parts.len(),
+                })
+                .to_string()
+            }
+            None => "{\"ok\":false}".to_string(),
+        }
+    }))
+    .unwrap_or_else(|_| JNI_PANIC_JSON.to_string());
+    jni_string_result(&mut env, output)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeArchiveDir(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    dir: JString<'_>,
+    out_cbz: JString<'_>,
+) -> jstring {
+    let dir = jni_string_arg(&mut env, &dir);
+    let out_cbz = jni_string_arg(&mut env, &out_cbz);
+    let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match komikku_archive::archive_chapter_dir(
+            Path::new(&dir),
+            Path::new(&out_cbz),
+            cancellation(),
+        ) {
+            Ok(stats) => serde_json::json!({
+                "ok": true,
+                "entries": stats.entries,
+                "bytes": stats.bytes_written,
+                "source_bytes": stats.source_bytes,
+            })
+            .to_string(),
+            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+        }
+    }))
+    .unwrap_or_else(|_| JNI_PANIC_JSON.to_string());
+    jni_string_result(&mut env, output)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeVerifyCbz(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    path: JString<'_>,
+) -> jstring {
+    let path = jni_string_arg(&mut env, &path);
+    let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match komikku_archive::verify_cbz(Path::new(&path), cancellation()) {
+            Ok(report) => serde_json::json!({
+                "ok": true,
+                "entries": report.entries,
+                "ok_entries": report.ok_entries,
+                "bad": report.bad_entries,
+            })
+            .to_string(),
+            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+        }
+    }))
+    .unwrap_or_else(|_| JNI_PANIC_JSON.to_string());
+    jni_string_result(&mut env, output)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeValidateBackup(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    path: JString<'_>,
+) -> jstring {
+    let path = jni_string_arg(&mut env, &path);
+    let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match komikku_backup::validate_backup(Path::new(&path), cancellation()) {
+            Ok(report) => serde_json::json!({
+                "ok": true,
+                "valid": report.valid,
+                "gzip_ok": report.gzip_ok,
+                "decompressed_bytes": report.decompressed_bytes,
+                "protobuf_fields": report.protobuf_fields,
+                "error": report.error,
+            })
+            .to_string(),
+            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+        }
+    }))
+    .unwrap_or_else(|_| JNI_PANIC_JSON.to_string());
+    jni_string_result(&mut env, output)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeDiffChapterUrls(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    existing_json: JString<'_>,
+    fetched_json: JString<'_>,
+) -> jstring {
+    let existing_json = jni_string_arg(&mut env, &existing_json);
+    let fetched_json = jni_string_arg(&mut env, &fetched_json);
+    let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let existing: Vec<String> = match serde_json::from_str(&existing_json) {
+            Ok(value) => value,
+            Err(e) => {
+                return serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+            }
+        };
+        let fetched: Vec<String> = match serde_json::from_str(&fetched_json) {
+            Ok(value) => value,
+            Err(e) => {
+                return serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+            }
+        };
+        let diff = komikku_network::diff_chapter_urls(&existing, &fetched);
+        serde_json::json!({
+            "ok": true,
+            "new": diff.new_urls,
+            "removed": diff.removed_urls,
+        })
+        .to_string()
+    }))
+    .unwrap_or_else(|_| JNI_PANIC_JSON.to_string());
+    jni_string_result(&mut env, output)
+}
+
+/// Batch chapter-number parsing for the domain bridge
+/// (`tachiyomi.domain.chapter.service.RustChapterRecognition`).
+/// Request: `[{"t": title, "n": name, "k": knownOrNull}, ...]`.
+/// Response: a JSON array of numbers in request order (`[]` on bad input,
+/// which the Kotlin caller treats as "fall back to the Kotlin parser").
+#[no_mangle]
+pub extern "system" fn Java_tachiyomi_domain_chapter_service_RustChapterRecognition_nativeParseChapterNumbers(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    request_json: JString<'_>,
+) -> jstring {
+    let request_json = jni_string_arg(&mut env, &request_json);
+    let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[derive(Deserialize)]
+        struct ChapterParseRequest {
+            t: String,
+            n: String,
+            k: Option<f64>,
+        }
+        let requests: Vec<ChapterParseRequest> = match serde_json::from_str(&request_json) {
+            Ok(value) => value,
+            Err(_) => return "[]".to_string(),
+        };
+        let values: Vec<f64> = requests
+            .iter()
+            .map(|request| {
+                komikku_domain::parse_chapter_number(&request.t, &request.n, request.k)
+            })
+            .collect();
+        serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string())
+    }))
+    .unwrap_or_else(|_| "[]".to_string());
+    jni_string_result(&mut env, output)
 }
 
 #[cfg(test)]

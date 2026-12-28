@@ -1,6 +1,8 @@
 package eu.kanade.tachiyomi.data.download
 
 import logcat.LogPriority
+import org.json.JSONArray
+import org.json.JSONObject
 import tachiyomi.core.common.util.system.logcat
 
 // KMK -->
@@ -51,7 +53,86 @@ object RustDownloader {
             ?: """{"stopped":true}"""
     }
 
+    /**
+     * Header-only image probe (komikku-image): dimensions + animated flag +
+     * tall-strip verdict for the file at [path], without decoding pixels.
+     * Returns null when Rust is unavailable or the file does not probe.
+     */
+    fun probeImage(path: String): JSONObject? {
+        if (!isAvailable) return null
+        return try {
+            nativeProbeImage(path)?.let { JSONObject(it) }
+        } catch (e: Throwable) {
+            logcat(LogPriority.ERROR, e)
+            null
+        }
+    }
+
+    /**
+     * Archives [dir] into [outCbz] with the Rust streaming writer
+     * (komikku-archive, atomic tmp+rename; the source dir is removed only
+     * on success). Returns false on any failure so callers fall back to
+     * the Kotlin ZipWriter path with the source dir intact.
+     */
+    fun archiveDirectory(dir: String, outCbz: String): Boolean {
+        if (!isAvailable) return false
+        return try {
+            val raw = nativeArchiveDir(dir, outCbz) ?: return false
+            JSONObject(raw).optBoolean("ok", false)
+        } catch (e: Throwable) {
+            logcat(LogPriority.ERROR, e)
+            false
+        }
+    }
+
+    /**
+     * Streaming gzip + protobuf-framing validation of a backup file
+     * (komikku-backup). Returns null when Rust is unavailable.
+     */
+    fun validateBackup(path: String): JSONObject? {
+        if (!isAvailable) return null
+        return try {
+            nativeValidateBackup(path)?.let { JSONObject(it) }
+        } catch (e: Throwable) {
+            logcat(LogPriority.ERROR, e)
+            null
+        }
+    }
+
+    /**
+     * Diffs database chapter URLs against a source's current list in Rust
+     * (komikku-network): returns (newUrls, removedUrls) in input order, or
+     * null when Rust is unavailable so callers keep their Kotlin fallback.
+     */
+    fun diffChapterUrls(existing: List<String>, fetched: List<String>): Pair<List<String>, List<String>>? {
+        if (!isAvailable) return null
+        return try {
+            val raw = nativeDiffChapterUrls(
+                JSONArray(existing).toString(),
+                JSONArray(fetched).toString(),
+            ) ?: return null
+            val result = JSONObject(raw)
+            if (!result.optBoolean("ok", false)) return null
+            fun strings(key: String): List<String> {
+                val array = result.optJSONArray(key) ?: return emptyList()
+                return (0 until array.length()).map { array.optString(it) }
+            }
+            strings("new") to strings("removed")
+        } catch (e: Throwable) {
+            logcat(LogPriority.ERROR, e)
+            null
+        }
+    }
+
     private external fun nativeDownload(manifestPath: String, progressPath: String): String?
+
+    private external fun nativeProbeImage(path: String): String?
+
+    private external fun nativeArchiveDir(dir: String, outCbz: String): String?
+
+    private external fun nativeValidateBackup(path: String): String?
+
+    private external fun nativeDiffChapterUrls(existingJson: String, fetchedJson: String): String?
 
     private external fun nativeRequestStop(stop: Boolean)
 }

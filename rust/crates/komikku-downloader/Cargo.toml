@@ -17,6 +17,11 @@ crate-type = ["cdylib", "rlib"]
 # <-- KMK
 [dependencies]
 komikku-core = { path = "../komikku-core" }
+komikku-domain = { path = "../komikku-domain" }
+komikku-network = { path = "../komikku-network" }
+komikku-archive = { path = "../komikku-archive" }
+komikku-image = { path = "../komikku-image" }
+komikku-backup = { path = "../komikku-backup" }
 log = "0.4"
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "stream", "gzip", "brotli", "http2"] }

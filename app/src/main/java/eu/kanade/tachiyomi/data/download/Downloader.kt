@@ -576,6 +576,7 @@ class Downloader(
             .put("per_host_limit", downloadPreferences.parallelPageLimit.get().coerceIn(1, 6))
             .put("rate_per_host_per_sec", 8.0)
             .put("max_attempts", 4)
+            .put("etag_cache_path", File(context.cacheDir, "rust_etag_cache.tsv").absolutePath)
             .put(
                 "chapters",
                 JSONArray().put(
@@ -831,6 +832,26 @@ class Downloader(
     private fun splitTallImageIfNeeded(page: Page, tmpDir: UniFile) {
         if (!downloadPreferences.splitTallImages.get()) return
 
+        // KMK -->
+        // Rust header probe: when it confidently reports a non-animated,
+        // non-tall image, skip Kotlin's full-buffer read + bounds decode.
+        // Any doubt (missing fields, SAF path, probe failure) falls through
+        // to the unchanged Kotlin path below.
+        if (tmpDir.uri.scheme == "file") {
+            val probePrefix = "%03d".format(Locale.ENGLISH, page.number)
+            val probeFile = tmpDir.listFiles()?.firstOrNull { it.name.orEmpty().startsWith(probePrefix) }
+            val probePath = probeFile?.uri?.path
+            if (probePath != null) {
+                val info = RustDownloader.probeImage(probePath)
+                if (info != null && info.optBoolean("ok", false) &&
+                    !info.optBoolean("animated", true) && !info.optBoolean("needs_split", true)
+                ) {
+                    return
+                }
+            }
+        }
+        // KMK <--
+
         try {
             val filenamePrefix = "%03d".format(Locale.ENGLISH, page.number)
             val imageFile = tmpDir.listFiles()?.firstOrNull { it.name.orEmpty().startsWith(filenamePrefix) }
@@ -892,6 +913,19 @@ class Downloader(
         // SY -->
         val encrypt = CbzCrypto.getPasswordProtectDlPref() && CbzCrypto.isPasswordSet()
         // SY <--
+
+        // KMK -->
+        // Rust streaming CBZ writer (atomic tmp+rename commit; source dir
+        // removed only on success) for file-backed dirs. Encrypted CBZs
+        // and SAF/content-backed dirs keep the Kotlin ZipWriter path below.
+        if (!encrypt && RustDownloader.isAvailable && mangaDir.uri.scheme == "file" && tmpDir.uri.scheme == "file") {
+            val dirPath = tmpDir.uri.path
+            val outPath = mangaDir.uri.path?.let { "$it/$dirname.cbz" }
+            if (dirPath != null && outPath != null && RustDownloader.archiveDirectory(dirPath, outPath)) {
+                return
+            }
+        }
+        // KMK <--
 
         val zip = mangaDir.createFile("$dirname.cbz$TMP_DIR_SUFFIX")
         if (zip?.isFile != true) throw Exception("Failed to create CBZ file for downloaded chapter")

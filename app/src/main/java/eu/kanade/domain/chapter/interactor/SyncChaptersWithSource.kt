@@ -7,6 +7,7 @@ import eu.kanade.domain.manga.interactor.UpdateManga
 import eu.kanade.domain.manga.model.toSManga
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.download.DownloadProvider
+import eu.kanade.tachiyomi.data.download.RustDownloader
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.online.HttpSource
@@ -74,11 +75,21 @@ class SyncChaptersWithSource(
 
         val newChapters = mutableListOf<Chapter>()
         val updatedChapters = mutableListOf<Chapter>()
-        val removedChapters = dbChapters.filterNot { dbChapter ->
+        // KMK -->
+        // Rust O(n+m) URL diff instead of the nested any{} scan below; any
+        // failure (library missing, bad payload) keeps the Kotlin filter.
+        val removedChapters = RustDownloader.diffChapterUrls(
+            dbChapters.map { it.url },
+            sourceChapters.map { it.url },
+        )?.let { (_, removedUrls) ->
+            val removedSet = removedUrls.toSet()
+            dbChapters.filter { it.url in removedSet }
+        } ?: dbChapters.filterNot { dbChapter ->
             sourceChapters.any { sourceChapter ->
                 dbChapter.url == sourceChapter.url
             }
         }
+        // KMK <--
 
         // Used to not set upload date of older chapters
         // to a higher value than newer chapters

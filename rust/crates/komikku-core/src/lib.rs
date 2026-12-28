@@ -16,6 +16,12 @@
 //! No function in this crate panics on fallible input paths: runtime
 //! creation is the one exception, and it is only reached inside the
 //! downloader's `catch_unwind`-guarded JNI entry points.
+//!
+//! Storage note (Phase 6 evaluation): SQLite access deliberately stays in
+//! Kotlin/SQLDelight. Android's SQLite is already native C, and a second
+//! writer from Rust (`rusqlite`) would contend on WAL locks with the
+//! Kotlin layer for no measurable gain. Rust owns only the state files it
+//! solely writes end-to-end (download manifest/progress, ETag cache).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once, OnceLock};

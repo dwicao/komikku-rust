@@ -40,6 +40,13 @@ object ChapterRecognition {
             return chapterNumber
         }
 
+        // KMK -->
+        // Rust domain parser (komikku-domain) when the native library is
+        // present; the Kotlin implementation below stays as the fallback
+        // for host tests and ABIs without a Rust build.
+        RustChapterRecognition.parseChapterNumber(mangaTitle, chapterName, chapterNumber)?.let { return it }
+        // KMK <--
+
         // Get chapter title with lower case
         val cleanChapterName = chapterName.lowercase()
             // Remove manga title from chapter title.

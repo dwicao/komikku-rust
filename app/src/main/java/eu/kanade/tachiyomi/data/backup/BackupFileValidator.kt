@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.data.backup
 
 import android.content.Context
 import android.net.Uri
+import eu.kanade.tachiyomi.data.download.RustDownloader
 import eu.kanade.tachiyomi.data.track.TrackerManager
 import tachiyomi.domain.source.service.SourceManager
 import uy.kohesive.injekt.Injekt
@@ -20,6 +21,22 @@ class BackupFileValidator(
      * @return List of missing sources or missing trackers.
      */
     fun validate(uri: Uri): Results {
+        // KMK -->
+        // Rust streaming pre-check for file-backed backups: a corrupt gzip
+        // stream is exactly what BackupDecoder below would reject, so fail
+        // fast here. Protobuf framing findings stay advisory — the schema
+        // checks below remain authoritative.
+        if (uri.scheme == "file") {
+            val path = uri.path
+            if (path != null) {
+                val report = RustDownloader.validateBackup(path)
+                if (report != null && report.optBoolean("ok", false) && !report.optBoolean("gzip_ok", true)) {
+                    throw IllegalStateException("Invalid backup file: corrupt gzip stream")
+                }
+            }
+        }
+        // KMK <--
+
         val backup = try {
             BackupDecoder(context).decode(uri)
         } catch (e: Exception) {

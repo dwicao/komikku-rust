@@ -1,0 +1,10 @@
+[package]
+name = "komikku-archive"
+version = "1.0.0"
+edition = "2021"
+description = "Streaming CBZ/ZIP engine for Komikku: stored-method ZIP writer with data descriptors (O(1) memory, atomic tmp+rename commit), central-directory reader for stored/deflated entries, CRC integrity verification, ComicInfo.xml read/write, and directory/cache size accounting."
+license = "Apache-2.0"
+
+[dependencies]
+komikku-core = { path = "../komikku-core" }
+flate2 = "1"

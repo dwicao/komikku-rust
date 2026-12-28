@@ -1,0 +1,10 @@
+[package]
+name = "komikku-backup"
+version = "1.0.0"
+edition = "2021"
+description = "Streaming backup engine pieces for Komikku: gzip compress/decompress without materializing whole backups in memory, an incremental protobuf wire-format walker used to validate .tachibk payloads before restore, and id-based merge planning for restore conflicts. Full schema encode/decode stays in Kotlin where the generated protobuf classes live."
+license = "Apache-2.0"
+
+[dependencies]
+komikku-core = { path = "../komikku-core" }
+flate2 = "1"

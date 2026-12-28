@@ -1,0 +1,9 @@
+[package]
+name = "komikku-domain"
+version = "1.0.0"
+edition = "2021"
+description = "Pure domain logic ported to Rust for Komikku: chapter number parsing (mirrors Kotlin ChapterRecognition), natural sorting, title normalization and typo-tolerant fuzzy matching. No I/O; exercised on host by unit tests and called in coarse batches from Kotlin."
+license = "Apache-2.0"
+
+[dependencies]
+regex = "1"

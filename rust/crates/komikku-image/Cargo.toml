@@ -1,0 +1,8 @@
+[package]
+name = "komikku-image"
+version = "1.0.0"
+edition = "2021"
+description = "Header-only image inspection and processing plans for Komikku: PNG/JPEG/WebP/GIF dimension probing without pixel decode, tall-strip (manhwa) split planning mirroring Kotlin ImageUtil thresholds, uniform-margin crop detection on raw RGBA buffers, double-page detection and aspect-preserving thumbnail sizing. Pixel work stays on Android's BitmapRegionDecoder."
+license = "Apache-2.0"
+
+[dependencies]

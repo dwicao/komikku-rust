@@ -3,12 +3,24 @@
 # built by GitHub CI into per-ABI .so files under app/src/main/jniLibs/.
 # Layout (crate names keep the Android-facing module names):
 #   crates/komikku-core       shared runtime, errors, logging, cancellation
-#   crates/komikku-downloader bulk download engine (JNI entry point)
-# Future crates (archive/image/network/domain/backup) join as members.
+#   crates/komikku-domain     chapter parsing, natural sort, title/fuzzy search
+#   crates/komikku-network    per-host rate limiting, ETag cache, update diffs
+#   crates/komikku-archive    streaming CBZ/ZIP writer + reader, ComicInfo
+#   crates/komikku-image      header dimension probes, split/crop/thumbnail plans
+#   crates/komikku-backup     streaming gzip + protobuf wire validation, merge plans
+#   crates/komikku-downloader bulk download engine + JNI entry points (the .so)
 # <-- KMK
 [workspace]
 resolver = "2"
-members = ["crates/komikku-core", "crates/komikku-downloader"]
+members = [
+    "crates/komikku-core",
+    "crates/komikku-domain",
+    "crates/komikku-network",
+    "crates/komikku-archive",
+    "crates/komikku-image",
+    "crates/komikku-backup",
+    "crates/komikku-downloader",
+]
 
 # Shared release tuning for every crate. Full LTO is reserved for the
 # release workflow; thin LTO keeps intermediate CI builds affordable.
