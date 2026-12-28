@@ -2,11 +2,15 @@ package eu.kanade.presentation.manga.components
 
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -18,6 +22,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import dev.icerock.moko.resources.StringResource
@@ -232,3 +237,128 @@ fun SetIntervalDialog(
         },
     )
 }
+
+// KMK -->
+data class DownloadRangePreview(
+    val count: Int,
+    val firstChapterName: String?,
+    val lastChapterName: String?,
+    val unknownNumberCount: Int,
+)
+
+@Composable
+fun DownloadRangeDialog(
+    onDismissRequest: () -> Unit,
+    previewProvider: (from: Double?, to: Double?, unreadOnly: Boolean) -> DownloadRangePreview?,
+    onConfirm: (from: Double, to: Double, unreadOnly: Boolean) -> Unit,
+) {
+    var fromText by rememberSaveable { mutableStateOf("") }
+    var toText by rememberSaveable { mutableStateOf("") }
+    var onlyUnread by rememberSaveable { mutableStateOf(true) }
+
+    // Accept both "." and "," as the decimal separator for inputs like 10.5
+    val from = fromText.trim().replace(',', '.').toDoubleOrNull()
+    val to = toText.trim().replace(',', '.').toDoubleOrNull()
+    val rangeValid = from != null && to != null && from >= 0 && to >= 0 && from <= to
+    val preview = if (from != null && to != null && from >= 0 && to >= 0 && from <= to) {
+        previewProvider(from, to, onlyUnread)
+    } else {
+        null
+    }
+    val showInvalidHint = (fromText.isNotBlank() || toText.isNotBlank()) && !rangeValid
+
+    AlertDialog(
+        onDismissRequest = onDismissRequest,
+        dismissButton = {
+            TextButton(onClick = onDismissRequest) {
+                Text(text = stringResource(MR.strings.action_cancel))
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = rangeValid && preview != null && preview.count > 0,
+                onClick = {
+                    onDismissRequest()
+                    if (from != null && to != null) {
+                        onConfirm(from, to, onlyUnread)
+                    }
+                },
+            ) {
+                Text(text = stringResource(MR.strings.action_ok))
+            }
+        },
+        title = {
+            Text(text = stringResource(KMR.strings.download_range_title))
+        },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = fromText,
+                    onValueChange = { fromText = it },
+                    label = { Text(text = stringResource(KMR.strings.download_range_from)) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = toText,
+                    onValueChange = { toText = it },
+                    label = { Text(text = stringResource(KMR.strings.download_range_to)) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = stringResource(KMR.strings.download_range_only_unread),
+                        modifier = Modifier.weight(1f),
+                    )
+                    Switch(
+                        checked = onlyUnread,
+                        onCheckedChange = { onlyUnread = it },
+                    )
+                }
+                if (showInvalidHint) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = stringResource(KMR.strings.download_range_invalid),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                if (preview != null) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = pluralStringResource(
+                            KMR.plurals.download_range_will_download,
+                            count = preview.count,
+                            preview.count,
+                        ),
+                    )
+                    val firstName = preview.firstChapterName
+                    val lastName = preview.lastChapterName
+                    if (firstName != null && lastName != null) {
+                        Text(
+                            text = stringResource(
+                                KMR.strings.download_range_between,
+                                firstName,
+                                lastName,
+                            ),
+                        )
+                    }
+                    if (preview.unknownNumberCount > 0) {
+                        Text(
+                            text = pluralStringResource(
+                                KMR.plurals.download_range_skipped_unknown,
+                                count = preview.unknownNumberCount,
+                                preview.unknownNumberCount,
+                            ),
+                        )
+                    }
+                }
+            }
+        },
+    )
+}
+// KMK <--

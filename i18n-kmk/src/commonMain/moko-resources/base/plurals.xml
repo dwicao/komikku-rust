@@ -1,3 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <plurals name="download_range_will_download">
+        <item quantity="one">%1$d chapter will be downloaded</item>
+        <item quantity="other">%1$d chapters will be downloaded</item>
+    </plurals>
+    <plurals name="download_range_skipped_unknown">
+        <item quantity="one">%1$d chapter without a chapter number will be skipped</item>
+        <item quantity="other">%1$d chapters without a chapter number will be skipped</item>
+    </plurals>
 </resources>

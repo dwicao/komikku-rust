@@ -53,6 +53,7 @@ import eu.kanade.presentation.manga.EditCoverAction
 import eu.kanade.presentation.manga.MangaScreen
 import eu.kanade.presentation.manga.components.ClearMangaDialog
 import eu.kanade.presentation.manga.components.DeleteChaptersDialog
+import eu.kanade.presentation.manga.components.DownloadRangeDialog
 import eu.kanade.presentation.manga.components.MangaCoverDialog
 import eu.kanade.presentation.manga.components.ScanlatorFilterDialog
 import eu.kanade.presentation.manga.components.SetIntervalDialog
@@ -650,6 +651,21 @@ class MangaScreen(
                 ClearMangaDialog(
                     onDismissRequest = onDismissRequest,
                     onConfirm = screenModel::clearManga,
+                )
+            }
+            is MangaScreenModel.Dialog.DownloadRange -> {
+                DownloadRangeDialog(
+                    onDismissRequest = onDismissRequest,
+                    previewProvider = { from, to, onlyUnread ->
+                        if (from == null || to == null) {
+                            null
+                        } else {
+                            screenModel.getDownloadRangePreview(from, to, onlyUnread)
+                        }
+                    },
+                    onConfirm = { from, to, onlyUnread ->
+                        screenModel.downloadChaptersInRange(from, to, onlyUnread)
+                    },
                 )
             }
             // KMK <--
