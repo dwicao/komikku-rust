@@ -55,7 +55,14 @@ internal class DownloadPageLoader(
     }
 
     private suspend fun getPagesFromArchive(file: UniFile): List<ReaderPage> {
-        val loader = ArchivePageLoader(file.archiveReader(context)).also { archivePageLoader = it }
+        // KMK -->
+        val archiveFile = if (file.uri.scheme == "file") {
+            file.uri.path?.let { java.io.File(it) }
+        } else {
+            null
+        }
+        val loader = ArchivePageLoader(file.archiveReader(context), archiveFile).also { archivePageLoader = it }
+        // KMK <--
         return loader.getPages()
     }
 

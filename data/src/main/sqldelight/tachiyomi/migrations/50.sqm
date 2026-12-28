@@ -1,0 +1,6 @@
+-- KMK -->
+-- Chapter listings filter by manga_id and order by source_order (see the
+-- merged-chapters query in chapters.sq); index both columns together so
+-- large libraries avoid a sort step per manga.
+CREATE INDEX idx_chapters_manga_source_order ON chapters(manga_id, source_order);
+-- KMK <--

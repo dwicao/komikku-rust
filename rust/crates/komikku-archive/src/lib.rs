@@ -383,6 +383,19 @@ pub struct ArchiveEntryInfo {
     pub uncompressed_size: u32,
     pub method: u16,
     pub local_header_offset: u32,
+    /// General-purpose bit flag from the central directory (bit 0 =
+    /// encrypted, bit 3 = sizes/CRC in a trailing data descriptor).
+    pub flags: u16,
+}
+
+impl ArchiveEntryInfo {
+    pub fn is_encrypted(&self) -> bool {
+        self.flags & 0x0001 != 0
+    }
+
+    pub fn is_stored(&self) -> bool {
+        self.method == METHOD_STORE && !self.is_encrypted()
+    }
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> ArchiveResult<u16> {
@@ -450,6 +463,7 @@ pub fn list_cbz(path: &Path) -> ArchiveResult<Vec<ArchiveEntryInfo>> {
         if read_u32(&central, pos)? != CENTRAL_HEADER_SIG {
             return Err(ArchiveError::InvalidZip("bad central header signature".to_string()));
         }
+        let flags = read_u16(&central, pos + 8)?;
         let method = read_u16(&central, pos + 10)?;
         let crc = read_u32(&central, pos + 16)?;
         let compressed = read_u32(&central, pos + 20)?;
@@ -470,6 +484,7 @@ pub fn list_cbz(path: &Path) -> ArchiveResult<Vec<ArchiveEntryInfo>> {
             uncompressed_size: uncompressed,
             method,
             local_header_offset: local_offset,
+            flags,
         });
         pos = name_end + extra_len + comment_len;
     }
@@ -613,6 +628,450 @@ pub fn extract_entry_to_path(
             Err(e)
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Central-directory LRU cache + STORE slice fast path (Phase 8)
+// ---------------------------------------------------------------------------
+
+/// Bounded LRU of parsed central directories, keyed by path and validated
+/// against `(size, mtime)` on every hit so a rewritten CBZ can never serve
+/// stale offsets. The reader opens the same chapter repeatedly while
+/// scrolling; without this cache each page paid a full tail+CD reparse.
+const CD_CACHE_CAPACITY: usize = 8;
+
+struct CdCacheEntry {
+    key: String,
+    size: u64,
+    modified: std::time::SystemTime,
+    entries: std::sync::Arc<Vec<ArchiveEntryInfo>>,
+}
+
+fn cd_cache() -> &'static std::sync::Mutex<Vec<CdCacheEntry>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<CdCacheEntry>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn cd_cache_lock() -> std::sync::MutexGuard<'static, Vec<CdCacheEntry>> {
+    cd_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// [list_cbz] behind the LRU cache. Returns the shared entry list; clone
+/// the `Arc` handles (entries are immutable once parsed).
+pub fn cached_list_cbz(path: &Path) -> ArchiveResult<std::sync::Arc<Vec<ArchiveEntryInfo>>> {
+    let metadata = std::fs::metadata(path)?;
+    let (size, modified) = (
+        metadata.len(),
+        metadata
+            .modified()
+            .unwrap_or(std::time::UNIX_EPOCH),
+    );
+    let key = path.to_string_lossy().into_owned();
+    {
+        let mut cache = cd_cache_lock();
+        if let Some(pos) = cache
+            .iter()
+            .position(|entry| entry.key == key && entry.size == size && entry.modified == modified)
+        {
+            let entry = cache.remove(pos);
+            let entries = entry.entries.clone();
+            cache.push(entry);
+            return Ok(entries);
+        }
+    }
+    let entries = std::sync::Arc::new(list_cbz(path)?);
+    let mut cache = cd_cache_lock();
+    cache.retain(|entry| entry.key != key);
+    cache.push(CdCacheEntry {
+        key,
+        size,
+        modified,
+        entries: entries.clone(),
+    });
+    while cache.len() > CD_CACHE_CAPACITY {
+        cache.remove(0);
+    }
+    Ok(entries)
+}
+
+/// Byte range of a STORE entry's payload inside the archive file:
+/// `(data_offset, byte_length)`. `Ok(None)` for DEFLATE/encrypted/missing
+/// entries — callers fall back to streaming extraction.
+pub fn stored_entry_slice(path: &Path, entry_name: &str) -> ArchiveResult<Option<(u64, u64)>> {
+    let entries = cached_list_cbz(path)?;
+    let Some(entry) = entries.iter().find(|e| e.name == entry_name) else {
+        return Ok(None);
+    };
+    if !entry.is_stored() {
+        return Ok(None);
+    }
+    let mut file = std::fs::File::open(path)?;
+    let offset = entry_data_offset(&mut file, entry)?;
+    // For STORE, compressed == uncompressed; the CRC in the central
+    // directory covers exactly the stored bytes.
+    Ok(Some((offset, entry.compressed_size as u64)))
+}
+
+/// Fast-path extraction for STORE entries: cached directory lookup plus a
+/// bounded positional copy (no decompression, no CD reparse), still
+/// CRC-verified and atomic (`<dest>.tmp` + rename). Returns `Ok(None)`
+/// when the entry is not a plain stored entry (DEFLATE/encrypted/missing)
+/// so the caller can use [extract_entry_to_path] instead.
+pub fn extract_stored_entry(
+    zip_path: &Path,
+    entry_name: &str,
+    dest: &Path,
+    token: &komikku_core::CancellationToken,
+) -> ArchiveResult<Option<u64>> {
+    let entries = cached_list_cbz(zip_path)?;
+    let Some(entry) = entries.iter().find(|e| e.name == entry_name).cloned() else {
+        return Ok(None);
+    };
+    if !entry.is_stored() {
+        return Ok(None);
+    }
+    let tmp_path = sibling_tmp(dest);
+    let result = (|| -> ArchiveResult<u64> {
+        let mut file = std::fs::File::open(zip_path)?;
+        let start = entry_data_offset(&mut file, &entry)?;
+        file.seek(SeekFrom::Start(start))?;
+        let mut reader = CrcReader {
+            inner: file.take(entry.compressed_size as u64),
+            crc: Crc32::new(),
+            count: 0,
+        };
+        let mut out = io::BufWriter::with_capacity(BUFFER_SIZE, std::fs::File::create(&tmp_path)?);
+        let mut buffer = vec![0u8; BUFFER_SIZE];
+        loop {
+            let read = reader.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            if token.is_cancelled() {
+                return Err(ArchiveError::Cancelled);
+            }
+            out.write_all(&buffer[..read])?;
+        }
+        out.flush()?;
+        if reader.crc.finalize() != entry.crc32
+            || reader.count != entry.compressed_size as u64
+        {
+            return Err(ArchiveError::InvalidZip(format!("CRC mismatch: {entry_name}")));
+        }
+        Ok(reader.count)
+    })();
+    match result {
+        Ok(bytes) => {
+            std::fs::rename(&tmp_path, dest)?;
+            Ok(Some(bytes))
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(e)
+        }
+    }
+}
+
+/// Warms the CD cache and pulls the first bytes of each named STORE entry
+/// into the OS page cache (reader prefetch of the next 1–3 pages).
+/// Returns how many entries were warmed. Best-effort: any failure simply
+/// means the reader falls back to on-demand reads.
+pub fn prefetch_entries(path: &Path, names: &[String]) -> usize {
+    let Ok(entries) = cached_list_cbz(path) else {
+        return 0;
+    };
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return 0;
+    };
+    let mut warmed = 0usize;
+    let mut probe = [0u8; 4096];
+    for name in names.iter().take(3) {
+        let Some(entry) = entries.iter().find(|e| e.name == *name) else {
+            continue;
+        };
+        if !entry.is_stored() {
+            continue;
+        }
+        let Ok(offset) = entry_data_offset(&mut file, entry) else {
+            continue;
+        };
+        if file.seek(SeekFrom::Start(offset)).is_ok()
+            && file.read(&mut probe).unwrap_or(0) > 0
+        {
+            warmed += 1;
+        }
+    }
+    warmed
+}
+
+// ---------------------------------------------------------------------------
+// Offline CBZ optimizer (Phase 11): user-triggered, never in-place unsafe
+// ---------------------------------------------------------------------------
+
+/// Options for [optimize_cbz].
+#[derive(Clone, Copy, Debug)]
+pub struct OptimizeOptions {
+    /// Auto-crop uniform white/black margins (bounded in komikku-image).
+    pub crop_margins: bool,
+    /// Transcode oversized lossless pages to WebP at this quality when the
+    /// result is smaller. `None` disables transcoding.
+    pub webp_quality: Option<u8>,
+}
+
+impl Default for OptimizeOptions {
+    fn default() -> Self {
+        Self {
+            crop_margins: false,
+            webp_quality: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OptimizeReport {
+    pub entries: usize,
+    /// Image entries whose bytes were replaced by a smaller encoding.
+    pub processed: usize,
+    /// Entries copied through untouched (metadata, animated, oversized,
+    /// undecodable, or no smaller encoding exists).
+    pub skipped: usize,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+}
+
+/// Entries larger than this are never loaded into memory for processing;
+/// they are copied through raw.
+const OPTIMIZE_MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+
+fn write_store_items(
+    items: &[(String, PathBuf)],
+    tmp_path: &Path,
+    token: &komikku_core::CancellationToken,
+) -> ArchiveResult<ArchiveStats> {
+    if items.len() > u16::MAX as usize {
+        return Err(ArchiveError::TooLarge("entry count"));
+    }
+    let file = std::fs::File::create(tmp_path)?;
+    let mut writer = CountingWriter {
+        inner: io::BufWriter::with_capacity(BUFFER_SIZE, file),
+        position: 0,
+    };
+    let mut records: Vec<CentralRecord> = Vec::with_capacity(items.len());
+    let mut source_bytes: u64 = 0;
+    let mut buffer = vec![0u8; BUFFER_SIZE];
+    for (name, source) in items {
+        if token.is_cancelled() {
+            return Err(ArchiveError::Cancelled);
+        }
+        let name_bytes = name.as_bytes();
+        if name_bytes.len() > u16::MAX as usize {
+            return Err(ArchiveError::TooLarge("entry name"));
+        }
+        if writer.position > u32::MAX as u64 {
+            return Err(ArchiveError::TooLarge("archive offset"));
+        }
+        let local_offset = writer.position as u32;
+        writer.write_all(&local_header(name_bytes))?;
+        let mut input = std::fs::File::open(source)?;
+        let mut crc = Crc32::new();
+        let mut size: u64 = 0;
+        loop {
+            let read = input.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            if token.is_cancelled() {
+                return Err(ArchiveError::Cancelled);
+            }
+            crc.update(&buffer[..read]);
+            size += read as u64;
+            writer.write_all(&buffer[..read])?;
+        }
+        if size > u32::MAX as u64 {
+            return Err(ArchiveError::TooLarge("entry size"));
+        }
+        let mut descriptor = Vec::with_capacity(16);
+        push_u32(&mut descriptor, DATA_DESCRIPTOR_SIG);
+        push_u32(&mut descriptor, crc.finalize());
+        push_u32(&mut descriptor, size as u32);
+        push_u32(&mut descriptor, size as u32);
+        writer.write_all(&descriptor)?;
+        source_bytes += size;
+        records.push(CentralRecord {
+            name: name_bytes.to_vec(),
+            crc: crc.finalize(),
+            size: size as u32,
+            local_offset,
+        });
+    }
+    if writer.position > u32::MAX as u64 {
+        return Err(ArchiveError::TooLarge("central directory offset"));
+    }
+    let central_offset = writer.position as u32;
+    for record in &records {
+        writer.write_all(&central_header(record))?;
+    }
+    let central_size = writer.position - central_offset as u64;
+    if central_size > u32::MAX as u64 {
+        return Err(ArchiveError::TooLarge("central directory size"));
+    }
+    let mut eocd = Vec::with_capacity(22);
+    push_u32(&mut eocd, EOCD_SIG);
+    push_u16(&mut eocd, 0);
+    push_u16(&mut eocd, 0);
+    push_u16(&mut eocd, records.len() as u16);
+    push_u16(&mut eocd, records.len() as u16);
+    push_u32(&mut eocd, central_size as u32);
+    push_u32(&mut eocd, central_offset);
+    push_u16(&mut eocd, 0);
+    writer.write_all(&eocd)?;
+    writer.flush()?;
+    writer.inner.get_ref().sync_all()?;
+    Ok(ArchiveStats {
+        entries: records.len(),
+        bytes_written: writer.position,
+        source_bytes,
+    })
+}
+
+fn with_extension(name: &str, ext: &str) -> String {
+    match name.rfind('.') {
+        Some(pos) if !name[..pos].ends_with('/') => format!("{}.{}", &name[..pos], ext),
+        _ => format!("{name}.{ext}"),
+    }
+}
+
+/// Rewrites a file-backed CBZ through a temp directory: entries are
+/// extracted, image entries optionally cropped/transcoded (smaller wins,
+/// animated/oversized/undecodable entries copy through), then the archive
+/// is rewritten as STORE entries to a sibling tmp file, CRC-verified, and
+/// atomically renamed over the original. Cancellation or any failure
+/// leaves the original byte-identical. Encrypted archives are refused.
+pub fn optimize_cbz(
+    path: &Path,
+    options: &OptimizeOptions,
+    token: &komikku_core::CancellationToken,
+) -> ArchiveResult<OptimizeReport> {
+    let entries = list_cbz(path)?;
+    if entries.iter().any(|e| e.is_encrypted()) {
+        return Err(ArchiveError::InvalidZip(
+            "encrypted CBZ cannot be optimized".to_string(),
+        ));
+    }
+    let bytes_before = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let work_dir = {
+        let mut text = path.as_os_str().to_os_string();
+        text.push(".optimize-tmp");
+        PathBuf::from(text)
+    };
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir)?;
+
+    let process_options = komikku_image::ProcessOptions {
+        crop_margins: options.crop_margins,
+        to_webp_quality: options.webp_quality,
+        ..komikku_image::ProcessOptions::default()
+    };
+
+    let mut items: Vec<(String, PathBuf)> = Vec::with_capacity(entries.len());
+    let mut report = OptimizeReport {
+        entries: entries.len(),
+        bytes_before,
+        ..Default::default()
+    };
+    let mut result: ArchiveResult<()> = Ok(());
+    for (index, entry) in entries.iter().enumerate() {
+        if token.is_cancelled() {
+            result = Err(ArchiveError::Cancelled);
+            break;
+        }
+        if entry.name.ends_with('/') {
+            continue; // directory entries are implicit in file names
+        }
+        let work_file = work_dir.join(format!("{index:04}.bin"));
+        match extract_entry_to_path(path, &entry.name, &work_file, token) {
+            Ok(_) => {}
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+        let mut final_name = entry.name.clone();
+        let mut processed = false;
+        if entry.uncompressed_size <= OPTIMIZE_MAX_ENTRY_BYTES {
+            if let Ok(raw) = std::fs::read(&work_file) {
+                if let Some(optimized) = komikku_image::process_image_bytes(&raw, &process_options) {
+                    if let Some(info) = komikku_image::probe_bytes(&optimized) {
+                        if let Err(e) = std::fs::write(&work_file, &optimized) {
+                            result = Err(ArchiveError::Io(e));
+                            break;
+                        }
+                        if info.format == "webp" && !final_name.ends_with(".webp") {
+                            final_name = with_extension(&entry.name, "webp");
+                        }
+                        processed = true;
+                    }
+                }
+            }
+        }
+        if processed {
+            report.processed += 1;
+        } else {
+            report.skipped += 1;
+        }
+        items.push((final_name, work_file));
+    }
+
+    // De-collide final names created by extension changes.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (name, _) in items.iter_mut() {
+        if !seen.insert(name.clone()) {
+            let mut suffix = 1u32;
+            loop {
+                let candidate = {
+                    let mut candidate = name.clone();
+                    if let Some(pos) = candidate.rfind('.') {
+                        candidate.insert_str(pos, &format!("-opt{suffix}"));
+                    } else {
+                        candidate.push_str(&format!("-opt{suffix}"));
+                    }
+                    candidate
+                };
+                if seen.insert(candidate.clone()) {
+                    *name = candidate;
+                    break;
+                }
+                suffix += 1;
+            }
+        }
+    }
+
+    if result.is_ok() {
+        let tmp_path = sibling_tmp(path);
+        result = write_store_items(&items, &tmp_path, token)
+            .and_then(|_| verify_cbz(&tmp_path, token))
+            .and_then(|verify| {
+                if verify.bad_entries.is_empty() && verify.ok_entries == items.len() {
+                    std::fs::rename(&tmp_path, path).map_err(ArchiveError::Io)
+                } else {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    Err(ArchiveError::InvalidZip(
+                        "optimized archive failed CRC verification".to_string(),
+                    ))
+                }
+            });
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+    result?;
+    report.bytes_after = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    Ok(report)
 }
 
 // ---------------------------------------------------------------------------
@@ -925,6 +1384,265 @@ mod tests {
         let dest = root.join("out.jpg");
         extract_entry_to_path(&cbz, "000.jpg", &dest, &token()).expect("extract deflated");
         assert_eq!(std::fs::read(&dest).expect("read out"), payload.to_vec());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn data_descriptor_matches_central_directory() {
+        let root = fresh_dir("komikku-archive-descriptor");
+        let chapter = root.join("chapter");
+        std::fs::create_dir_all(&chapter).expect("chapter dir");
+        let payload = b"descriptor-consistency-payload";
+        std::fs::write(chapter.join("000.jpg"), payload).expect("page");
+        let cbz = root.join("chapter.cbz");
+        write_cbz_from_dir(&chapter, &cbz, &token()).expect("write cbz");
+
+        let raw = std::fs::read(&cbz).expect("read raw");
+        // Local header: crc/sizes are zero (data-descriptor style).
+        assert_eq!(read_u32(&raw, 0).expect("sig"), LOCAL_HEADER_SIG);
+        assert_eq!(read_u32(&raw, 14).expect("local crc"), 0);
+        assert_eq!(read_u32(&raw, 18).expect("local csize"), 0);
+        assert_eq!(read_u32(&raw, 22).expect("local usize"), 0);
+        let name_len = read_u16(&raw, 26).expect("name len") as usize;
+        let data_start = 30 + name_len;
+        assert_eq!(&raw[data_start..data_start + payload.len()], payload);
+        // Data descriptor right after the payload must agree with the
+        // central directory on crc/sizes — libarchive and Java's
+        // ZipInputStream both rely on one of the two being exact.
+        let desc = data_start + payload.len();
+        assert_eq!(read_u32(&raw, desc).expect("desc sig"), DATA_DESCRIPTOR_SIG);
+        let desc_crc = read_u32(&raw, desc + 4).expect("desc crc");
+        let desc_csize = read_u32(&raw, desc + 8).expect("desc csize");
+        let desc_usize = read_u32(&raw, desc + 12).expect("desc usize");
+        let entries = list_cbz(&cbz).expect("list");
+        assert_eq!(desc_crc, entries[0].crc32);
+        assert_eq!(desc_crc, crc32(payload));
+        assert_eq!(desc_csize as usize, payload.len());
+        assert_eq!(desc_usize as usize, payload.len());
+        assert_eq!(entries[0].compressed_size as usize, payload.len());
+        assert_ne!(entries[0].flags & 0x0008, 0, "data-descriptor flag set");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn store_slice_offset_and_fast_extract() {
+        let root = fresh_dir("komikku-archive-slice");
+        let chapter = root.join("chapter");
+        std::fs::create_dir_all(&chapter).expect("chapter dir");
+        let payload = vec![42u8; 5000];
+        std::fs::write(chapter.join("000.jpg"), b"first").expect("p0");
+        std::fs::write(chapter.join("001.jpg"), &payload).expect("p1");
+        let cbz = root.join("chapter.cbz");
+        write_cbz_from_dir(&chapter, &cbz, &token()).expect("write cbz");
+
+        let (offset, len) = stored_entry_slice(&cbz, "001.jpg")
+            .expect("slice")
+            .expect("stored slice");
+        assert_eq!(len, payload.len() as u64);
+        let raw = std::fs::read(&cbz).expect("raw");
+        assert_eq!(&raw[offset as usize..offset as usize + len as usize], payload.as_slice());
+
+        let dest = root.join("fast.jpg");
+        let extracted = extract_stored_entry(&cbz, "001.jpg", &dest, &token())
+            .expect("fast extract")
+            .expect("some");
+        assert_eq!(extracted, payload.len() as u64);
+        assert_eq!(std::fs::read(&dest).expect("read"), payload);
+
+        // Missing entry -> Ok(None), never an error/panic.
+        assert_eq!(stored_entry_slice(&cbz, "nope.jpg").expect("missing"), None);
+
+        // DEFLATE entries decline the fast path.
+        let deflated = root.join("deflated.cbz");
+        {
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(b"abc").expect("deflate");
+            let compressed = encoder.finish().expect("finish");
+            let name = b"x.jpg";
+            let mut archive = Vec::new();
+            push_u32(&mut archive, LOCAL_HEADER_SIG);
+            push_u16(&mut archive, 20);
+            push_u16(&mut archive, 0);
+            push_u16(&mut archive, METHOD_DEFLATE);
+            push_u16(&mut archive, DOS_TIME);
+            push_u16(&mut archive, DOS_DATE);
+            push_u32(&mut archive, crc32(b"abc"));
+            push_u32(&mut archive, compressed.len() as u32);
+            push_u32(&mut archive, 3);
+            push_u16(&mut archive, name.len() as u16);
+            push_u16(&mut archive, 0);
+            archive.extend_from_slice(name);
+            archive.extend_from_slice(&compressed);
+            let central_offset = archive.len() as u32;
+            push_u32(&mut archive, CENTRAL_HEADER_SIG);
+            push_u16(&mut archive, 20);
+            push_u16(&mut archive, 20);
+            push_u16(&mut archive, 0);
+            push_u16(&mut archive, METHOD_DEFLATE);
+            push_u16(&mut archive, DOS_TIME);
+            push_u16(&mut archive, DOS_DATE);
+            push_u32(&mut archive, crc32(b"abc"));
+            push_u32(&mut archive, compressed.len() as u32);
+            push_u32(&mut archive, 3);
+            push_u16(&mut archive, name.len() as u16);
+            push_u16(&mut archive, 0);
+            push_u16(&mut archive, 0);
+            push_u16(&mut archive, 0);
+            push_u16(&mut archive, 0);
+            push_u32(&mut archive, 0);
+            push_u32(&mut archive, 0);
+            archive.extend_from_slice(name);
+            let central_size = archive.len() as u32 - central_offset;
+            push_u32(&mut archive, EOCD_SIG);
+            push_u16(&mut archive, 0);
+            push_u16(&mut archive, 0);
+            push_u16(&mut archive, 1);
+            push_u16(&mut archive, 1);
+            push_u32(&mut archive, central_size);
+            push_u32(&mut archive, central_offset);
+            push_u16(&mut archive, 0);
+            std::fs::write(&deflated, archive).expect("write deflated");
+        }
+        assert_eq!(stored_entry_slice(&deflated, "x.jpg").expect("deflate slice"), None);
+        assert_eq!(
+            extract_stored_entry(&deflated, "x.jpg", &root.join("never.jpg"), &token())
+                .expect("deflate fast"),
+            None
+        );
+        assert!(!root.join("never.jpg").exists());
+        // Prefetch warms stored entries and declines deflated ones.
+        assert_eq!(prefetch_entries(&cbz, &["001.jpg".to_string()]), 1);
+        assert_eq!(prefetch_entries(&deflated, &["x.jpg".to_string()]), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cd_cache_invalidates_on_rewrite_and_evicts_lru() {
+        let root = fresh_dir("komikku-archive-cdcache");
+        let chapter = root.join("chapter");
+        std::fs::create_dir_all(&chapter).expect("chapter dir");
+        std::fs::write(chapter.join("000.jpg"), b"a").expect("p0");
+        let cbz = root.join("chapter.cbz");
+        write_cbz_from_dir(&chapter, &cbz, &token()).expect("write 1");
+        assert_eq!(cached_list_cbz(&cbz).expect("list 1").len(), 1);
+
+        std::fs::write(chapter.join("001.jpg"), b"bb").expect("p1");
+        write_cbz_from_dir(&chapter, &cbz, &token()).expect("write 2");
+        assert_eq!(cached_list_cbz(&cbz).expect("list 2").len(), 2, "rewrite invalidates");
+
+        for index in 0..(CD_CACHE_CAPACITY + 4) {
+            let dir = root.join(format!("ch{index}"));
+            std::fs::create_dir_all(&dir).expect("dir");
+            std::fs::write(dir.join("000.jpg"), vec![index as u8; 10]).expect("page");
+            let path = root.join(format!("ch{index}.cbz"));
+            write_cbz_from_dir(&dir, &path, &token()).expect("write many");
+            cached_list_cbz(&path).expect("cache many");
+        }
+        assert!(cd_cache_lock().len() <= CD_CACHE_CAPACITY, "LRU stays bounded");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn noise_png_bytes() -> Vec<u8> {
+        use image::ImageEncoder as _;
+        let mut state: u32 = 0x9E37_79B9;
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        };
+        let mut img = image::RgbaImage::new(160, 160);
+        for pixel in img.pixels_mut() {
+            *pixel = image::Rgba([next(), next(), next(), 255]);
+        }
+        let rgba = image::DynamicImage::ImageRgba8(img).to_rgba8();
+        let mut out = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut out)
+            .write_image(
+                rgba.as_raw(),
+                rgba.width(),
+                rgba.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .expect("png encode");
+        out
+    }
+
+    fn build_optimizer_fixture(root: &Path) -> PathBuf {
+        let chapter = root.join("chapter");
+        std::fs::create_dir_all(&chapter).expect("chapter dir");
+        std::fs::write(chapter.join("000.png"), noise_png_bytes()).expect("noise page");
+        std::fs::write(
+            chapter.join("ComicInfo.xml"),
+            comic_info_to_xml("Series", "1"),
+        )
+        .expect("comicinfo");
+        let cbz = root.join("chapter.cbz");
+        write_cbz_from_dir(&chapter, &cbz, &token()).expect("write cbz");
+        cbz
+    }
+
+    #[test]
+    fn optimizer_transcodes_and_preserves_metadata() {
+        let root = fresh_dir("komikku-archive-optimize");
+        let cbz = build_optimizer_fixture(&root);
+        let before = std::fs::metadata(&cbz).expect("meta").len();
+        let options = OptimizeOptions {
+            crop_margins: false,
+            webp_quality: Some(80),
+        };
+        let report = optimize_cbz(&cbz, &options, &token()).expect("optimize");
+        assert_eq!(report.entries, 2);
+        assert_eq!(report.processed, 1);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.bytes_before, before);
+        assert!(report.bytes_after < report.bytes_before, "optimizer shrinks archive");
+
+        let entries = list_cbz(&cbz).expect("list optimized");
+        assert!(entries.iter().any(|e| e.name == "000.webp"), "webp entry: {:?}", entries.iter().map(|e| &e.name).collect::<Vec<_>>());
+        assert!(entries.iter().any(|e| e.name == "ComicInfo.xml"));
+        let verify = verify_cbz(&cbz, &token()).expect("verify optimized");
+        assert!(verify.bad_entries.is_empty());
+        assert_eq!(verify.ok_entries, 2);
+        let info = read_comic_info(&cbz).expect("comicinfo").expect("present");
+        assert_eq!(info.series.as_deref(), Some("Series"));
+        // No leftovers next to the archive.
+        assert!(!root.join("chapter.cbz.tmp").exists());
+        assert!(!root.join("chapter.cbz.optimize-tmp").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn optimizer_cancellation_leaves_original_untouched() {
+        let root = fresh_dir("komikku-archive-optimize-cancel");
+        let cbz = build_optimizer_fixture(&root);
+        let original = std::fs::read(&cbz).expect("original bytes");
+        let cancelled = token();
+        cancelled.cancel();
+        let options = OptimizeOptions {
+            crop_margins: true,
+            webp_quality: Some(80),
+        };
+        let result = optimize_cbz(&cbz, &options, &cancelled);
+        assert!(matches!(result, Err(ArchiveError::Cancelled)));
+        assert_eq!(std::fs::read(&cbz).expect("after bytes"), original);
+        assert!(!root.join("chapter.cbz.tmp").exists());
+        assert!(!root.join("chapter.cbz.optimize-tmp").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn truncated_cbz_errors_without_panicking() {
+        let root = fresh_dir("komikku-archive-truncated");
+        let chapter = root.join("chapter");
+        std::fs::create_dir_all(&chapter).expect("chapter dir");
+        std::fs::write(chapter.join("000.jpg"), vec![9u8; 10_000]).expect("page");
+        let cbz = root.join("chapter.cbz");
+        write_cbz_from_dir(&chapter, &cbz, &token()).expect("write");
+        let raw = std::fs::read(&cbz).expect("raw");
+        std::fs::write(&cbz, &raw[..raw.len() / 2]).expect("truncate");
+        assert!(list_cbz(&cbz).is_err());
+        assert!(cached_list_cbz(&cbz).is_err());
+        assert!(extract_stored_entry(&cbz, "000.jpg", &root.join("o.jpg"), &token()).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

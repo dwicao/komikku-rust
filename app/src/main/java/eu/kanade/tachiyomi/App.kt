@@ -257,6 +257,11 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
         return ImageLoader.Builder(this).apply {
             val callFactoryLazy = lazy { Injekt.get<NetworkHelper>().client }
             components {
+                // KMK -->
+                // Opt-in Rust page fetcher; declines every request that did
+                // not set the rustPageFetch extra, leaving OkHttp default.
+                add(eu.kanade.tachiyomi.data.coil.RustPageFetcher.Factory())
+                // KMK <--
                 // NetworkFetcher.Factory
                 add(OkHttpNetworkFetcherFactory(callFactoryLazy::value))
                 // Decoder.Factory

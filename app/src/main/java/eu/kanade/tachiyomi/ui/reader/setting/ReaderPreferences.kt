@@ -70,6 +70,8 @@ class ReaderPreferences(
     // KMK -->
     val webtoonScaleType: Preference<WebtoonScaleType> = preferenceStore.getEnum("pref_webtoon_scale_type_key", WebtoonScaleType.FIT)
     val longStripGapSmartScale: Preference<Boolean> = preferenceStore.getBoolean("pref_webtoon_smart_scale_long_strip_gap", false)
+
+    val rustOnlineReaderFetch: Preference<Boolean> = preferenceStore.getBoolean("rust_online_reader_fetch", false)
     // KMK <--
 
     val zoomStart: Preference<Int> = preferenceStore.getInt("pref_zoom_start_key", 1)

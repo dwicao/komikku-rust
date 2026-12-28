@@ -75,6 +75,11 @@ object SettingsDownloadScreen : SearchableSettings {
                 title = stringResource(KMR.strings.rust_download_engine),
                 subtitle = stringResource(KMR.strings.rust_download_engine_summary),
             ),
+            Preference.PreferenceItem.SwitchPreference(
+                preference = downloadPreferences.rustCbzOptimizer,
+                title = stringResource(KMR.strings.rust_cbz_optimizer),
+                subtitle = stringResource(KMR.strings.rust_cbz_optimizer_summary),
+            ),
             // KMK <--
             getDeleteChaptersGroup(
                 downloadPreferences = downloadPreferences,

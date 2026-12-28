@@ -131,7 +131,16 @@ class ChapterLoader(
                     source is LocalSource -> source.getFormat(chapter.chapter).let { format ->
                         when (format) {
                             is Format.Directory -> DirectoryPageLoader(format.file)
-                            is Format.Archive -> ArchivePageLoader(format.file.archiveReader(context))
+                            // KMK -->
+                            is Format.Archive -> ArchivePageLoader(
+                                format.file.archiveReader(context),
+                                if (format.file.uri.scheme == "file") {
+                                    format.file.uri.path?.let { java.io.File(it) }
+                                } else {
+                                    null
+                                },
+                            )
+                            // KMK <--
                             is Format.Epub -> EpubPageLoader(format.file.epubReader(context))
                         }
                     }
@@ -149,7 +158,16 @@ class ChapterLoader(
             source is LocalSource -> source.getFormat(chapter.chapter).let { format ->
                 when (format) {
                     is Format.Directory -> DirectoryPageLoader(format.file)
-                    is Format.Archive -> ArchivePageLoader(format.file.archiveReader(context))
+                    // KMK -->
+                    is Format.Archive -> ArchivePageLoader(
+                        format.file.archiveReader(context),
+                        if (format.file.uri.scheme == "file") {
+                            format.file.uri.path?.let { java.io.File(it) }
+                        } else {
+                            null
+                        },
+                    )
+                    // KMK <--
                     is Format.Epub -> EpubPageLoader(format.file.epubReader(context))
                 }
             }

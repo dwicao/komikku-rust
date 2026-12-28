@@ -125,6 +125,10 @@
     <string name="download_range_empty">No chapters in this range are available to download</string>
     <string name="rust_download_engine">Rust download engine</string>
     <string name="rust_download_engine_summary">Faster bulk downloads with per-host rate limiting and adaptive backoff. Falls back to the built-in downloader if unavailable.</string>
+    <string name="rust_reader_fetch">Fast online reader fetch (experimental)</string>
+    <string name="rust_reader_fetch_summary">Downloads online reader pages through the Rust engine with shared connection pooling and per-host rate limiting. Falls back to the built-in loader on any failure.</string>
+    <string name="rust_cbz_optimizer">Optimize CBZ on download</string>
+    <string name="rust_cbz_optimizer_summary">After archiving a downloaded chapter, transcode oversized lossless pages to WebP in Rust and repack the CBZ. Originals are kept if optimization fails.</string>
     <!-- Tracking section -->
     <string name="pref_auto_sync_progress_from_trackers">Auto sync progress from Trackers</string>
     <string name="sync_progress_from_trackers_up_to_chapter">Sync progress from Trackers up to chapter %d</string>

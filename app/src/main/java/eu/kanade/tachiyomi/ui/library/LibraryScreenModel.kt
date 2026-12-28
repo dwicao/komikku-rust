@@ -1250,6 +1250,31 @@ class LibraryScreenModel(
                 .distinctBy { it.libraryManga.manga.source }
                 .fastMapNotNull { sourceManager.get(it.libraryManga.manga.source) }
                 .associateBy { it.id }
+            // KMK -->
+            // Rust library-index fast path (Phase 9): plain-text queries only.
+            // Any field operator, exclusion, namespace component, tracker
+            // filter, or metadata source keeps the Kotlin engine below.
+            if (
+                loggedInTrackServices.isEmpty() &&
+                !query.startsWith("id:", true) &&
+                !query.startsWith("src:", true) &&
+                parsedQuery.isNotEmpty() &&
+                parsedQuery.all { it is Text && !it.excluded } &&
+                // Pure-numeric queries can mean "match the source id" in
+                // the Kotlin engine; the Rust index cannot express that.
+                parsedQuery.none { (it as Text).asQuery().all(Char::isDigit) } &&
+                unfiltered.none { isMetadataSource(it.libraryManga.manga.source) }
+            ) {
+                // KMK -->
+                // Alias search titles live only in the metadata DB; the
+                // index covers title/author/artist/description/source/genres.
+                // KMK <--
+                val rustIds = RustLibraryIndex.search(unfiltered, query)
+                if (rustIds != null) {
+                    return unfiltered.fastFilter { it.libraryManga.manga.id in rustIds }
+                }
+            }
+            // KMK <--
             unfiltered.asFlow().cancellable().filter { item ->
                 val mangaId = item.libraryManga.manga.id
                 if (query.startsWith("id:", true)) {

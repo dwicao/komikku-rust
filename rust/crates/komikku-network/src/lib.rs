@@ -393,6 +393,324 @@ pub fn update_concurrency(active_sources: usize, per_source: usize, global_cap: 
     (active_sources.max(1) * per_source).clamp(1, global_cap)
 }
 
+// ---------------------------------------------------------------------------
+// Shared HTTP client + streaming fetch-to-file (online reader fast path)
+// ---------------------------------------------------------------------------
+
+use std::sync::{Arc, OnceLock};
+
+static SHARED_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+/// The process-wide `reqwest` client (rustls, HTTP/2, gzip/brotli,
+/// keep-alive pooling). `pool_max_idle_per_host` only takes effect on the
+/// first call, matching the downloader's previous lazy-client behavior.
+pub fn shared_client(pool_max_idle_per_host: usize) -> reqwest::Client {
+    SHARED_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(30))
+                .timeout(Duration::from_secs(120))
+                .pool_max_idle_per_host(pool_max_idle_per_host.clamp(2, 16))
+                .gzip(true)
+                .brotli(true)
+                .build()
+                .unwrap_or_default()
+        })
+        .clone()
+}
+
+/// Options for [fetch_to_file].
+#[derive(Clone, Copy, Debug)]
+pub struct FetchOptions {
+    pub max_attempts: u32,
+}
+
+impl Default for FetchOptions {
+    fn default() -> Self {
+        Self { max_attempts: 3 }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FetchOutcome {
+    pub status: u16,
+    pub bytes_written: u64,
+    /// True when the server answered 304 and the existing destination
+    /// file was reused untouched.
+    pub from_cache_304: bool,
+}
+
+#[derive(Debug)]
+pub enum FetchError {
+    Http { status: u16, message: String },
+    Network(String),
+    Io(std::io::Error),
+    Cancelled,
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FetchError::Http { status, message } => write!(f, "HTTP {status}: {message}"),
+            FetchError::Network(message) => write!(f, "network: {message}"),
+            FetchError::Io(e) => write!(f, "io: {e}"),
+            FetchError::Cancelled => write!(f, "cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for FetchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            FetchError::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for FetchError {
+    fn from(e: std::io::Error) -> Self {
+        FetchError::Io(e)
+    }
+}
+
+enum AttemptOutcome {
+    Success(FetchOutcome, Option<(String, String)>),
+    Retryable { message: String, delay: Duration },
+    Fatal(FetchError),
+    Cancelled,
+}
+
+/// Fetches `url` (with caller-supplied headers — source headers plus
+/// WebView/CookieManager cookies resolved by Kotlin) streaming straight to
+/// `dest` through a sibling tmp file + atomic rename. No body bytes cross
+/// any FFI boundary. Honors an optional shared [ETagCache] (conditional
+/// requests; 304 reuses an existing `dest`) and an optional per-host
+/// [HostGate] with the same classified-retry feedback as the downloader.
+/// TLS verification stays fully enabled (rustls webpki roots).
+pub async fn fetch_to_file(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(String, String)],
+    dest: &Path,
+    etag_cache: Option<&Arc<Mutex<ETagCache>>>,
+    gate: Option<&HostGate>,
+    token: &komikku_core::CancellationToken,
+    options: &FetchOptions,
+) -> Result<FetchOutcome, FetchError> {
+    let max_attempts = options.max_attempts.max(1);
+    let mut last_error = String::new();
+    for attempt in 1..=max_attempts {
+        if token.is_cancelled() {
+            return Err(FetchError::Cancelled);
+        }
+        if let Some(gate) = gate {
+            if !gate.acquire(token).await {
+                return Err(FetchError::Cancelled);
+            }
+        }
+
+        let mut builder = client.get(url);
+        if let Some(cache) = etag_cache {
+            let validators = lock(cache)
+                .get(url)
+                .map(|(etag, last_modified)| (etag.to_string(), last_modified.to_string()));
+            if let Some((etag, last_modified)) = validators {
+                if !etag.is_empty() {
+                    if let Ok(value) = reqwest::header::HeaderValue::from_bytes(etag.as_bytes()) {
+                        builder = builder.header(reqwest::header::IF_NONE_MATCH, value);
+                    }
+                }
+                if !last_modified.is_empty() {
+                    if let Ok(value) =
+                        reqwest::header::HeaderValue::from_bytes(last_modified.as_bytes())
+                    {
+                        builder = builder.header(reqwest::header::IF_MODIFIED_SINCE, value);
+                    }
+                }
+            }
+        }
+        for (name, value) in headers {
+            if let (Ok(name), Ok(value)) = (
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                reqwest::header::HeaderValue::from_bytes(value.as_bytes()),
+            ) {
+                builder = builder.header(name, value);
+            }
+        }
+
+        let outcome = run_fetch_attempt(builder, dest, token).await;
+        match outcome {
+            AttemptOutcome::Success(success, validators) => {
+                if let Some(gate) = gate {
+                    gate.on_success();
+                }
+                if let (Some(cache), Some((etag, last_modified))) = (etag_cache, &validators) {
+                    lock(cache).put(url, etag, last_modified);
+                }
+                return Ok(success);
+            }
+            AttemptOutcome::Retryable { message, delay } => {
+                if let Some(gate) = gate {
+                    gate.on_throttled(delay);
+                }
+                last_error = message;
+                if attempt >= max_attempts {
+                    break;
+                }
+                if !token.sleep_or_cancelled(delay).await {
+                    return Err(FetchError::Cancelled);
+                }
+            }
+            AttemptOutcome::Fatal(error) => {
+                if let Some(gate) = gate {
+                    gate.on_failure();
+                }
+                return Err(error);
+            }
+            AttemptOutcome::Cancelled => {
+                if let Some(gate) = gate {
+                    gate.on_failure();
+                }
+                return Err(FetchError::Cancelled);
+            }
+        }
+    }
+    Err(FetchError::Network(last_error))
+}
+
+async fn run_fetch_attempt(
+    builder: reqwest::RequestBuilder,
+    dest: &Path,
+    token: &komikku_core::CancellationToken,
+) -> AttemptOutcome {
+    use tokio::io::AsyncWriteExt;
+
+    let mut response = match builder.send().await {
+        Ok(response) => response,
+        Err(e) => {
+            if token.is_cancelled() {
+                return AttemptOutcome::Cancelled;
+            }
+            let delay = backoff(1, None);
+            return AttemptOutcome::Retryable {
+                message: format!("{e}"),
+                delay,
+            };
+        }
+    };
+    let status = response.status().as_u16();
+    if status == 304 {
+        return match std::fs::metadata(dest) {
+            Ok(meta) if meta.len() > 0 => AttemptOutcome::Success(
+                FetchOutcome {
+                    status,
+                    bytes_written: meta.len(),
+                    from_cache_304: true,
+                },
+                None,
+            ),
+            _ => AttemptOutcome::Fatal(FetchError::Http {
+                status,
+                message: "304 without local copy".to_string(),
+            }),
+        };
+    }
+    if !(200..300).contains(&status) {
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_retry_after_secs);
+        let retryable = status == 429 || status == 503 || status == 408 || (500..600).contains(&status);
+        return if retryable {
+            AttemptOutcome::Retryable {
+                message: format!("HTTP {status}"),
+                delay: backoff(1, retry_after),
+            }
+        } else {
+            AttemptOutcome::Fatal(FetchError::Http {
+                status,
+                message: format!("HTTP {status}"),
+            })
+        };
+    }
+
+    let resp_etag = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let resp_last_modified = response
+        .headers()
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let validators = match (&resp_etag, &resp_last_modified) {
+        (Some(etag), _) => Some((etag.clone(), resp_last_modified.clone().unwrap_or_default())),
+        (None, Some(last_modified)) => Some((String::new(), last_modified.clone())),
+        (None, None) => None,
+    };
+
+    let tmp_path = sibling_tmp_path(dest);
+    let file_result = tokio::fs::File::create(&tmp_path).await;
+    let mut file = match file_result {
+        Ok(file) => file,
+        Err(e) => {
+            return AttemptOutcome::Fatal(FetchError::Io(e));
+        }
+    };
+    let mut total: u64 = 0;
+    loop {
+        if token.is_cancelled() {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return AttemptOutcome::Cancelled;
+        }
+        match response.chunk().await {
+            Ok(Some(bytes)) => {
+                if let Err(e) = file.write_all(&bytes).await {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return AttemptOutcome::Fatal(FetchError::Io(e));
+                }
+                total += bytes.len() as u64;
+            }
+            Ok(None) => break,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return AttemptOutcome::Retryable {
+                    message: format!("body: {e}"),
+                    delay: backoff(1, None),
+                };
+            }
+        }
+    }
+    if let Err(e) = file.flush().await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return AttemptOutcome::Fatal(FetchError::Io(e));
+    }
+    drop(file);
+    match tokio::fs::rename(&tmp_path, dest).await {
+        Ok(()) => AttemptOutcome::Success(
+            FetchOutcome {
+                status,
+                bytes_written: total,
+                from_cache_304: false,
+            },
+            validators,
+        ),
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            AttemptOutcome::Fatal(FetchError::Io(e))
+        }
+    }
+}
+
+fn sibling_tmp_path(dest: &Path) -> std::path::PathBuf {
+    let mut text = dest.as_os_str().to_os_string();
+    text.push(".tmp");
+    std::path::PathBuf::from(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,6 +815,197 @@ mod tests {
         assert_eq!(update_concurrency(3, 2, 8), 6);
         assert_eq!(update_concurrency(10, 2, 8), 8);
         assert_eq!(update_concurrency(0, 0, 0), 1);
+    }
+
+    // --- fetch_to_file against a local one-shot HTTP server ---
+
+    use std::io::{Read as _, Write as _};
+    use std::sync::Arc as StdArc;
+
+    fn serve_once(response: Vec<u8>) -> (u16, StdArc<Mutex<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let captured = StdArc::new(Mutex::new(String::new()));
+        let captured_writer = captured.clone();
+        std::thread::spawn(move || {
+            listener.set_nonblocking(false).ok();
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            request.extend_from_slice(&buf[..n]);
+                            if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                *captured_writer.lock().unwrap_or_else(|p| p.into_inner()) =
+                    String::from_utf8_lossy(&request).into_owned();
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        });
+        (port, captured)
+    }
+
+    fn http_response(status_line: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+        let mut out = format!("HTTP/1.1 {status_line}\r\nContent-Length: {}\r\n", body.len());
+        for (name, value) in headers {
+            out.push_str(&format!("{name}: {value}\r\n"));
+        }
+        out.push_str("Connection: close\r\n\r\n");
+        let mut bytes = out.into_bytes();
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    fn fetch_runtime() -> komikku_core::CancellationToken {
+        komikku_core::CancellationToken::new()
+    }
+
+    #[test]
+    fn fetch_200_streams_to_file_and_caches_etag() {
+        let runtime = komikku_core::new_runtime().expect("runtime");
+        let token = fetch_runtime();
+        let (port, _captured) = serve_once(http_response(
+            "200 OK",
+            &[("ETag", "\"v1\""), ("Content-Type", "image/jpeg")],
+            b"hello-page",
+        ));
+        let url = format!("http://127.0.0.1:{port}/img.jpg");
+        let dir = std::env::temp_dir().join("komikku-network-fetch-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let dest = dir.join("page.jpg");
+        let cache = StdArc::new(Mutex::new(ETagCache::new()));
+
+        let outcome = runtime
+            .block_on(fetch_to_file(
+                &shared_client(4),
+                &url,
+                &[],
+                &dest,
+                Some(&cache),
+                None,
+                &token,
+                &FetchOptions::default(),
+            ))
+            .expect("fetch ok");
+        assert_eq!(outcome.bytes_written, 10);
+        assert!(!outcome.from_cache_304);
+        assert_eq!(std::fs::read(&dest).expect("dest"), b"hello-page");
+        let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(guard.get(&url), Some(("\"v1\"", "")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_conditional_304_reuses_existing_file() {
+        let runtime = komikku_core::new_runtime().expect("runtime");
+        let token = fetch_runtime();
+        let dir = std::env::temp_dir().join("komikku-network-fetch-304");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let dest = dir.join("page.jpg");
+        std::fs::write(&dest, b"hello-page").expect("seed dest");
+        let cache = StdArc::new(Mutex::new(ETagCache::new()));
+        cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .put("http://127.0.0.1/img.jpg", "\"v1\"", "");
+
+        let (port, captured) = serve_once(http_response("304 Not Modified", &[], &[]));
+        let url = format!("http://127.0.0.1:{port}/img.jpg");
+        // Cache is keyed by the exact URL the fetch uses.
+        cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .put(&url, "\"v1\"", "");
+
+        let outcome = runtime
+            .block_on(fetch_to_file(
+                &shared_client(4),
+                &url,
+                &[],
+                &dest,
+                Some(&cache),
+                None,
+                &token,
+                &FetchOptions::default(),
+            ))
+            .expect("fetch ok");
+        assert!(outcome.from_cache_304);
+        assert_eq!(std::fs::read(&dest).expect("dest"), b"hello-page");
+        let request = captured.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert!(
+            request.to_lowercase().contains("if-none-match: \"v1\""),
+            "request: {request}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_propagates_cookie_and_referer_headers() {
+        let runtime = komikku_core::new_runtime().expect("runtime");
+        let token = fetch_runtime();
+        let (port, captured) = serve_once(http_response("200 OK", &[], b"x"));
+        let url = format!("http://127.0.0.1:{port}/img.jpg");
+        let dir = std::env::temp_dir().join("komikku-network-fetch-headers");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let dest = dir.join("page.jpg");
+        let headers = vec![
+            ("Cookie".to_string(), "session=abc123".to_string()),
+            ("Referer".to_string(), "https://example.com/manga/1".to_string()),
+            ("User-Agent".to_string(), "KomikkuTest/1.0".to_string()),
+        ];
+        runtime
+            .block_on(fetch_to_file(
+                &shared_client(4),
+                &url,
+                &headers,
+                &dest,
+                None,
+                None,
+                &token,
+                &FetchOptions::default(),
+            ))
+            .expect("fetch ok");
+        let request = captured.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let lowered = request.to_lowercase();
+        assert!(lowered.contains("cookie: session=abc123"), "request: {request}");
+        assert!(lowered.contains("referer: https://example.com/manga/1"), "request: {request}");
+        assert!(lowered.contains("user-agent: komikkutest/1.0"), "request: {request}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_cancelled_token_aborts_without_writing() {
+        let runtime = komikku_core::new_runtime().expect("runtime");
+        let token = fetch_runtime();
+        token.cancel();
+        let dir = std::env::temp_dir().join("komikku-network-fetch-cancel");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let dest = dir.join("page.jpg");
+        let result = runtime.block_on(fetch_to_file(
+            &shared_client(4),
+            "http://127.0.0.1:1/img.jpg",
+            &[],
+            &dest,
+            None,
+            None,
+            &token,
+            &FetchOptions::default(),
+        ));
+        assert!(matches!(result, Err(FetchError::Cancelled)));
+        assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

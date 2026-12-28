@@ -74,6 +74,11 @@ object SettingsReaderScreen : SearchableSettings {
                 preference = readerPref.smallerTapZone,
                 title = stringResource(KMR.strings.pref_viewer_nav_smaller_tap_zone),
             ),
+            Preference.PreferenceItem.SwitchPreference(
+                preference = readerPref.rustOnlineReaderFetch,
+                title = stringResource(KMR.strings.rust_reader_fetch),
+                subtitle = stringResource(KMR.strings.rust_reader_fetch_summary),
+            ),
             // KMK <--
             // SY -->
             Preference.PreferenceItem.SwitchPreference(

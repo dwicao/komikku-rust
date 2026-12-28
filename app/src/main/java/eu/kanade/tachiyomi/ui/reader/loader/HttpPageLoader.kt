@@ -3,6 +3,9 @@ package eu.kanade.tachiyomi.ui.reader.loader
 import eu.kanade.domain.source.service.SourcePreferences
 import eu.kanade.tachiyomi.data.cache.ChapterCache
 import eu.kanade.tachiyomi.data.database.models.toDomainChapter
+// KMK -->
+import eu.kanade.tachiyomi.data.download.RustDownloader
+// KMK <--
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
@@ -25,10 +28,17 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+// KMK -->
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import org.json.JSONArray
+// KMK <--
 import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.core.common.util.lang.withIOContext
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+// KMK -->
+import java.io.File
+// KMK <--
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.PriorityBlockingQueue
 import kotlin.concurrent.atomics.AtomicInt
@@ -274,6 +284,61 @@ internal class HttpPageLoader(
     }
     // KMK <--
 
+    // KMK -->
+    /**
+     * Attempts the Rust fetch-to-file fast path for one page. Returns true
+     * only when the image landed in the chapter cache; every failure mode
+     * (network, HTTP status, cache edit contention) returns false so the
+     * caller runs the regular OkHttp download. Headers mirror the bulk
+     * downloader's manifest (source headers + CookieManager cookies), so
+     * WebView-solved Cloudflare sessions keep working.
+     */
+    private fun tryLoadPageWithRust(page: ReaderPage, imageUrl: String): Boolean {
+        val cacheFile = chapterCache.getImageFile(imageUrl)
+        val parent = cacheFile.parentFile ?: return false
+        // Stable per-URL anchor file: a later conditional request can
+        // answer 304 against its validators only while this file exists.
+        // Rust overwrites it via tmp+rename on every successful fetch.
+        val tmpFile = File(parent, "rustfetch-${imageUrl.hashCode()}.bin")
+        val etagCacheFile = File(parent, "rust_reader_etag.tsv")
+        return try {
+            val headers = JSONArray()
+            val sourceHeaders = source.headers
+            for (i in 0 until sourceHeaders.size) {
+                headers.put(
+                    JSONArray()
+                        .put(sourceHeaders.name(i))
+                        .put(sourceHeaders.value(i)),
+                )
+            }
+            if (sourceHeaders.get("Cookie") == null) {
+                val cookies = try {
+                    source.client.cookieJar.loadForRequest(imageUrl.toHttpUrl())
+                } catch (e: Exception) {
+                    emptyList()
+                }
+                if (cookies.isNotEmpty()) {
+                    val cookieHeader = cookies.joinToString("; ") { "${it.name}=${it.value}" }
+                    headers.put(JSONArray().put("Cookie").put(cookieHeader))
+                }
+            }
+            val result = RustDownloader.fetchToFile(
+                url = imageUrl,
+                destPath = tmpFile.absolutePath,
+                headersJson = headers.toString(),
+                etagCachePath = etagCacheFile.absolutePath,
+                perHostLimit = readerThreads,
+                ratePerHostPerSec = 0.0,
+            ) ?: return false
+            if (result.optLong("bytes", 0) <= 0) return false
+            chapterCache.putImageFileToCache(imageUrl, tmpFile)
+        } catch (e: Throwable) {
+            if (e is CancellationException) throw e
+            false
+        }
+    }
+    // KMK <--
+
     /**
      * Loads the page, retrieving the image URL and downloading the image if necessary.
      * Downloaded images are stored in the chapter cache.
@@ -290,8 +355,23 @@ internal class HttpPageLoader(
 
             if (force || !chapterCache.isImageInCache(imageUrl)) {
                 page.status = Page.State.DownloadImage
-                val imageResponse = source.getImage(page, dataSaver)
-                chapterCache.putImageToCache(imageUrl, imageResponse)
+                // KMK -->
+                // Rust online-reader fetch (Phase 10, opt-in pref, default
+                // off): streams the page to a temp file in Rust (shared
+                // per-host gates + conditional-request cache), then commits
+                // it into the chapter cache. EH-based sources and active
+                // data-saver rewrites keep the OkHttp path untouched, as
+                // does any Rust failure.
+                val rustLoaded = readerPreferences.rustOnlineReaderFetch.get() &&
+                    RustDownloader.isAvailable &&
+                    !source.isEhBasedSource() &&
+                    dataSaver === DataSaver.NoOp &&
+                    tryLoadPageWithRust(page, imageUrl)
+                if (!rustLoaded) {
+                    val imageResponse = source.getImage(page, dataSaver)
+                    chapterCache.putImageToCache(imageUrl, imageResponse)
+                }
+                // KMK <--
             }
 
             page.stream = { chapterCache.getImageFile(imageUrl).inputStream() }

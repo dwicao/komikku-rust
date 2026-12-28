@@ -11,10 +11,16 @@ import coil3.fetch.Fetcher
 import coil3.fetch.SourceFetchResult
 import coil3.getOrDefault
 import coil3.request.Options
+// KMK -->
+import coil3.size.pxOrElse
+// KMK <--
 import com.hippo.unifile.UniFile
 import eu.kanade.domain.ui.UiPreferences
 import eu.kanade.tachiyomi.data.cache.CoverCache
 import eu.kanade.tachiyomi.data.coil.MangaCoverFetcher.Companion.USE_CUSTOM_COVER_KEY
+// KMK -->
+import eu.kanade.tachiyomi.data.download.RustDownloader
+// KMK <--
 import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.source.online.HttpSource
 import kotlinx.coroutines.CancellationException
@@ -109,7 +115,11 @@ class MangaCoverFetcher(
         // KMK <--
         return SourceFetchResult(
             source = ImageSource(
-                file = file.toOkioPath(),
+                // KMK -->
+                // Small (grid-sized) requests decode the Rust-generated
+                // thumbnail instead of the full-resolution cover.
+                file = (rustThumbnail(file) ?: file).toOkioPath(),
+                // KMK <--
                 fileSystem = FileSystem.SYSTEM,
                 diskCacheKey = diskCacheKey,
             ),
@@ -117,6 +127,33 @@ class MangaCoverFetcher(
             dataSource = DataSource.DISK,
         )
     }
+
+    // KMK -->
+    /**
+     * Returns a 640px Rust-generated thumbnail sibling for [file] when the
+     * request is grid-sized (<= 1024px on the longest axis), generating it
+     * once outside the JVM heap. Null keeps the original file for
+     * detail-sized requests and every Rust failure mode.
+     */
+    private fun rustThumbnail(file: File): File? {
+        if (!RustDownloader.isAvailable) return null
+        val requestedWidth = options.size.width.pxOrElse { Int.MAX_VALUE }
+        val requestedHeight = options.size.height.pxOrElse { Int.MAX_VALUE }
+        val requested = maxOf(requestedWidth, requestedHeight)
+        if (requested <= 0 || requested > 1024) return null
+        val thumb = File(file.parentFile, file.name + ".rustthumb.jpg")
+        if (thumb.exists() && thumb.length() > 0) return thumb
+        return try {
+            if (RustDownloader.makeThumbnail(file.absolutePath, thumb.absolutePath, 640, 640)) {
+                thumb
+            } else {
+                null
+            }
+        } catch (e: Throwable) {
+            null
+        }
+    }
+    // KMK <--
 
     private fun fileUriLoader(uri: String): FetchResult {
         // KMK -->

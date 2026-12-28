@@ -21,6 +21,9 @@
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 
+pub mod binary;
+pub mod library_index;
+
 fn number_regex() -> &'static regex::Regex {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     RE.get_or_init(|| {

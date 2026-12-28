@@ -61,6 +61,11 @@ class GetApplicationRelease(
         return Result.NewUpdate(latest)
     }
 
+    // Fork releases (dwicao/komikku-rust, tags like "rust-v1.14.3.3") always
+    // use stable version comparison against versionName, even for preview
+    // builds whose commit-count comparison could never match a rust-v* tag.
+    private fun Arguments.isForkRepository(): Boolean = repository == "dwicao/komikku-rust"
+
     /**
      * Replaces upstream's `isNewVersion`, see [parseReleaseVersion] and [compareReleaseVersions].
      *
@@ -68,14 +73,6 @@ class GetApplicationRelease(
      *
      * Release (stable) version compares with current's [Arguments.versionName] ("v0.1.2").
      */
-    /**
-     * Fork releases (dwicao/komikku-rust, tags like "rust-v1.14.3.3") always
-     * use stable version comparison against [Arguments.versionName], even
-     * for preview builds whose commit-count comparison could never match a
-     * rust-v* tag.
-     */
-    private fun Arguments.isForkRepository(): Boolean = repository == "dwicao/komikku-rust"
-
     private fun Arguments.currentVersion(): List<Int>? {
         return if (isForkRepository()) {
             parseReleaseVersion(isPreview = false, versionTag = versionName)

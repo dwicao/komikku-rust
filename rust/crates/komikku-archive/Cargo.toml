@@ -7,4 +7,8 @@ license = "Apache-2.0"
 
 [dependencies]
 komikku-core = { path = "../komikku-core" }
+komikku-image = { path = "../komikku-image" }
 flate2 = "1"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }

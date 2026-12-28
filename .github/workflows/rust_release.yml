@@ -60,6 +60,14 @@ jobs:
           RUST_ABIS: arm64-v8a
         run: bash .github/scripts/build-rust-android.sh
 
+      # KMK -->
+      - name: Report Rust library sizes
+        run: |
+          echo "--- libkomikku_downloader.so (bytes, full LTO) ---"
+          find app/src/main/jniLibs -name "*.so" -exec wc -c {} \; || true
+          echo "Baseline rust-v1.14.3.3: arm64 APK 38360483 bytes"
+      # KMK <--
+
       - name: Set up gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
 

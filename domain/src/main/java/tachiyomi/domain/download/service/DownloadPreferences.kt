@@ -61,6 +61,8 @@ class DownloadPreferences(
     val downloadCacheRenewInterval: Preference<Int> = preferenceStore.getInt("download_cache_renew_interval", 1)
 
     val rustDownloadEngine: Preference<Boolean> = preferenceStore.getBoolean("rust_download_engine", true)
+
+    val rustCbzOptimizer: Preference<Boolean> = preferenceStore.getBoolean("rust_cbz_optimizer", false)
     // KMK <--
 
     companion object {

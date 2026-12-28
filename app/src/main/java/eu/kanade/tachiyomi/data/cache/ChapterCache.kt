@@ -192,6 +192,33 @@ class ChapterCache(
         }
     }
 
+    // KMK -->
+    /**
+     * Commits an already-downloaded image [file] (e.g. fetched by the Rust
+     * reader fast path) into the disk cache under [imageUrl]'s key without
+     * an OkHttp response body. Returns false when the entry could not be
+     * edited (concurrent load in flight) so callers keep their fallback.
+     */
+    @Throws(IOException::class)
+    fun putImageFileToCache(imageUrl: String, file: File): Boolean {
+        var editor: DiskLruCache.Editor? = null
+        try {
+            val key = DiskUtil.hashKeyForDisk(imageUrl)
+            editor = diskCache.edit(key) ?: return false
+            file.inputStream().use { input ->
+                editor.newOutputStream(0).use { output ->
+                    input.copyTo(output)
+                }
+            }
+            diskCache.flush()
+            editor.commit()
+            return true
+        } finally {
+            editor?.abortUnlessCommitted()
+        }
+    }
+    // KMK <--
+
     fun clear(): Int {
         var deletedFiles = 0
         cacheDir.listFiles()?.forEach {

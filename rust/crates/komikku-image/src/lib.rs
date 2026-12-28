@@ -375,6 +375,207 @@ pub fn thumbnail_dims(width: u32, height: u32, max_width: u32, max_height: u32) 
     (out_w.min(max_width).max(1), out_h.min(max_height).max(1))
 }
 
+// ---------------------------------------------------------------------------
+// Pixel pipeline (Phase 11): decode -> optional safe crop -> optional WebP
+// ---------------------------------------------------------------------------
+
+/// Options for [process_image_bytes].
+#[derive(Clone, Copy, Debug)]
+pub struct ProcessOptions {
+    /// Auto-crop uniform background margins (bounded, never destructive).
+    pub crop_margins: bool,
+    /// Per-channel tolerance for "same as background" crop detection.
+    pub crop_threshold: u8,
+    /// Transcode to WebP at this quality (1..=100) when the result is
+    /// smaller than the input. `None` keeps the source format.
+    pub to_webp_quality: Option<u8>,
+    /// Hard pixel ceiling for decode; larger images keep their original
+    /// bytes (tall manhwa strips stay on the Android region decoder).
+    pub max_pixels: u64,
+}
+
+impl Default for ProcessOptions {
+    fn default() -> Self {
+        Self {
+            crop_margins: false,
+            crop_threshold: 8,
+            to_webp_quality: None,
+            max_pixels: 64_000_000,
+        }
+    }
+}
+
+fn decode_guarded(input: &[u8], max_pixels: u64) -> Option<image::DynamicImage> {
+    let info = probe_bytes(input)?;
+    if info.animated {
+        return None;
+    }
+    let pixels = info.width as u64 * info.height as u64;
+    if pixels == 0 || pixels > max_pixels {
+        return None;
+    }
+    let reader = image::ImageReader::new(std::io::Cursor::new(input))
+        .with_guessed_format()
+        .ok()?;
+    reader.decode().ok()
+}
+
+fn encode_same_format(img: &image::DynamicImage, format: &str) -> Option<Vec<u8>> {
+    use image::ImageEncoder as _;
+    match format {
+        "png" => {
+            let rgba = img.to_rgba8();
+            let mut out = Vec::new();
+            let encoder = image::codecs::png::PngEncoder::new(&mut out);
+            encoder
+                .write_image(
+                    rgba.as_raw(),
+                    rgba.width(),
+                    rgba.height(),
+                    image::ExtendedColorType::Rgba8,
+                )
+                .ok()?;
+            Some(out)
+        }
+        "jpeg" => {
+            let rgb = img.to_rgb8();
+            let mut out = Vec::new();
+            let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
+            encoder
+                .write_image(
+                    rgb.as_raw(),
+                    rgb.width(),
+                    rgb.height(),
+                    image::ExtendedColorType::Rgb8,
+                )
+                .ok()?;
+            Some(out)
+        }
+        "webp" => encode_webp(img, 90),
+        _ => None,
+    }
+}
+
+fn encode_webp(img: &image::DynamicImage, quality: u8) -> Option<Vec<u8>> {
+    use image::ImageEncoder as _;
+    let rgba = img.to_rgba8();
+    let mut out = Vec::new();
+    let encoder =
+        image::codecs::webp::WebPEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
+    encoder
+        .write_image(
+            rgba.as_raw(),
+            rgba.width(),
+            rgba.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .ok()?;
+    Some(out)
+}
+
+/// Runs the bounded pixel pipeline over one encoded image. Returns the
+/// optimized bytes, or `None` when the original must be kept verbatim:
+/// animated/oversized/undecodable inputs, unsafe or empty crops, WebP
+/// transcodes that are not smaller, and no-op option sets.
+pub fn process_image_bytes(input: &[u8], options: &ProcessOptions) -> Option<Vec<u8>> {
+    let info = probe_bytes(input)?;
+    let mut img = decode_guarded(input, options.max_pixels)?;
+    let mut changed = false;
+
+    if options.crop_margins {
+        let (width, height) = (img.width(), img.height());
+        let rgba = img.to_rgba8();
+        if let Some((x, y, w, h)) =
+            find_crop_rect(rgba.as_raw(), width, height, options.crop_threshold)
+        {
+            // Safety bounds: never crop a page to a sliver or to nothing.
+            // Blank pages already yield None from find_crop_rect; here we
+            // additionally require >= 25% remaining area and >= 16 px edges.
+            let kept_area = w as u64 * h as u64;
+            let total_area = width as u64 * height as u64;
+            let is_full = x == 0 && y == 0 && w == width && h == height;
+            if !is_full && w >= 16 && h >= 16 && total_area > 0 && kept_area * 4 >= total_area {
+                img = img.crop_imm(x, y, w, h);
+                changed = true;
+            }
+        }
+    }
+
+    if let Some(quality) = options.to_webp_quality {
+        if info.format != "webp" {
+            if let Some(encoded) = encode_webp(&img, quality) {
+                if encoded.len() < input.len() {
+                    return Some(encoded);
+                }
+            }
+        }
+    }
+    if changed {
+        // Crop-only optimization: re-encode in the source format and keep
+        // the result only when it actually shrinks the entry.
+        let encoded = encode_same_format(&img, info.format)?;
+        if encoded.len() < input.len() {
+            return Some(encoded);
+        }
+    }
+    None
+}
+
+/// Outcome of a successful thumbnail generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThumbReport {
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+}
+
+/// Generates a cover thumbnail from `src` into `dst` (tmp + atomic rename):
+/// decode off-heap, aspect-preserving downscale into the requested box
+/// (never upscaled), JPEG q85 encode. Returns `Err` with a short reason
+/// for animated/oversized/undecodable sources so Kotlin can fall back to
+/// its normal cover loading untouched.
+pub fn make_thumbnail_from_file(
+    src: &Path,
+    dst: &Path,
+    max_width: u32,
+    max_height: u32,
+) -> Result<ThumbReport, String> {
+    use image::ImageEncoder as _;
+
+    let bytes = std::fs::read(src).map_err(|e| format!("read: {e}"))?;
+    let img = decode_guarded(&bytes, 64_000_000)
+        .ok_or_else(|| "unsupported or oversized source".to_string())?;
+    let (target_w, target_h) = thumbnail_dims(img.width(), img.height(), max_width, max_height);
+    if target_w == 0 || target_h == 0 {
+        return Err("degenerate thumbnail bounds".to_string());
+    }
+    let thumb = img.thumbnail(target_w, target_h);
+    let rgb = thumb.to_rgb8();
+    let mut out = Vec::new();
+    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
+    encoder
+        .write_image(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| format!("encode: {e}"))?;
+
+    let tmp_path = {
+        let mut text = dst.as_os_str().to_os_string();
+        text.push(".tmp");
+        std::path::PathBuf::from(text)
+    };
+    std::fs::write(&tmp_path, &out).map_err(|e| format!("write: {e}"))?;
+    std::fs::rename(&tmp_path, dst).map_err(|e| format!("rename: {e}"))?;
+    Ok(ThumbReport {
+        width: thumb.width(),
+        height: thumb.height(),
+        bytes: out.len() as u64,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,6 +702,109 @@ mod tests {
         assert_eq!(find_crop_rect(&vec![255u8; 4 * 3 * 4], 4, 3, 8), None);
         // Size mismatch is rejected rather than misread.
         assert_eq!(find_crop_rect(&rgba, 5, 3, 8), None);
+    }
+
+    fn encode_png(img: &image::DynamicImage) -> Vec<u8> {
+        use image::ImageEncoder as _;
+        let rgba = img.to_rgba8();
+        let mut out = Vec::new();
+        let encoder = image::codecs::png::PngEncoder::new(&mut out);
+        encoder
+            .write_image(
+                rgba.as_raw(),
+                rgba.width(),
+                rgba.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .expect("png encode");
+        out
+    }
+
+    #[test]
+    fn crop_pipeline_shrinks_white_margins_safely() {
+        // 120x120 white page with a 60x60 black block centered.
+        let mut img = image::RgbaImage::from_pixel(120, 120, image::Rgba([255, 255, 255, 255]));
+        for y in 30..90 {
+            for x in 30..90 {
+                img.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+            }
+        }
+        let png = encode_png(&image::DynamicImage::ImageRgba8(img));
+        let options = ProcessOptions {
+            crop_margins: true,
+            ..ProcessOptions::default()
+        };
+        let processed = process_image_bytes(&png, &options).expect("crop produces output");
+        let info = probe_bytes(&processed).expect("probe processed");
+        assert_eq!((info.width, info.height), (60, 60));
+        assert!(processed.len() < png.len(), "cropped output must shrink");
+
+        // Blank page: no crop, original kept.
+        let blank = encode_png(&image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            40,
+            40,
+            image::Rgba([255, 255, 255, 255]),
+        )));
+        assert_eq!(process_image_bytes(&blank, &options), None);
+    }
+
+    #[test]
+    fn webp_transcode_skips_when_not_smaller() {
+        // Deterministic noise: PNG stays huge, lossy WebP wins easily.
+        let mut state: u32 = 0x1234_5678;
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        };
+        let mut img = image::RgbaImage::new(200, 200);
+        for pixel in img.pixels_mut() {
+            *pixel = image::Rgba([next(), next(), next(), 255]);
+        }
+        let png = encode_png(&image::DynamicImage::ImageRgba8(img));
+        let options = ProcessOptions {
+            to_webp_quality: Some(80),
+            ..ProcessOptions::default()
+        };
+        let processed = process_image_bytes(&png, &options).expect("webp transcode");
+        assert!(processed.len() < png.len());
+        let info = probe_bytes(&processed).expect("probe webp");
+        assert_eq!(info.format, "webp");
+        assert_eq!((info.width, info.height), (200, 200));
+    }
+
+    #[test]
+    fn thumbnail_generation_respects_bounds_and_keeps_aspect() {
+        let dir = std::env::temp_dir().join("komikku-image-thumb-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let src = dir.join("cover.png");
+        let png = encode_png(&image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            800,
+            400,
+            image::Rgba([10, 20, 30, 255]),
+        )));
+        std::fs::write(&src, png).expect("write src");
+        let dst = dir.join("thumb.jpg");
+        let report = make_thumbnail_from_file(&src, &dst, 200, 200).expect("thumbnail");
+        assert_eq!((report.width, report.height), (200, 100));
+        let info = probe_bytes(&std::fs::read(&dst).expect("read thumb")).expect("probe thumb");
+        assert_eq!(info.format, "jpeg");
+        assert_eq!((info.width, info.height), (200, 100));
+        // No upscale: tiny source keeps its size.
+        let small = dir.join("small.png");
+        std::fs::write(
+            &small,
+            encode_png(&image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                20,
+                10,
+                image::Rgba([0, 0, 0, 255]),
+            ))),
+        )
+        .expect("write small");
+        let report = make_thumbnail_from_file(&small, &dir.join("small.jpg"), 200, 200)
+            .expect("small thumbnail");
+        assert_eq!((report.width, report.height), (20, 10));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

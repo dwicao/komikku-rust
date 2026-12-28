@@ -678,8 +678,8 @@ pub fn download_manifest(manifest_path: &str, progress_path: &str) -> String {
 
 // --- JNI boundary (called from eu.kanade.tachiyomi.data.download.RustDownloader) ---
 
-use jni::objects::{JObject, JString};
-use jni::sys::{jboolean, jstring};
+use jni::objects::{JByteArray, JObject, JString};
+use jni::sys::{jboolean, jbyte, jbyteArray, jint, jstring};
 use jni::JNIEnv;
 
 #[no_mangle]
@@ -915,6 +915,440 @@ pub extern "system" fn Java_tachiyomi_domain_chapter_service_RustChapterRecognit
         serde_json::to_string(&values).unwrap_or_else(|_| "[]".to_string())
     }))
     .unwrap_or_else(|_| "[]".to_string());
+    jni_string_result(&mut env, output)
+}
+
+// --- Binary FFI fast paths (Phase 9) + online-reader fetch (Phase 10) ---
+//
+// Byte arrays cross JNI exactly once per coarse call (bulk payloads in,
+// compact results out); no per-item calls, no image bytes over JNI.
+
+fn jni_byte_array_arg(env: &mut JNIEnv<'_>, array: &JByteArray<'_>) -> Option<Vec<u8>> {
+    let guard = env.get_byte_array_elements(array).ok()?;
+    Some(guard.iter().map(|b| *b as u8).collect())
+}
+
+fn jni_byte_array_result(env: &mut JNIEnv<'_>, bytes: &[u8]) -> jbyteArray {
+    match env.new_byte_array(bytes.len() as jint) {
+        Ok(array) => {
+            if !bytes.is_empty() {
+                let signed: Vec<jbyte> = bytes.iter().map(|b| *b as jbyte).collect();
+                let _ = env.set_byte_array_region(&array, 0, &signed);
+            }
+            array.into_raw()
+        }
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Binary chapter-parse twin of `nativeParseChapterNumbers` (declared on
+/// `RustChapterRecognition`). Returns null on any decode failure so Kotlin
+/// falls back to the JSON bridge / Kotlin parser.
+#[no_mangle]
+pub extern "system" fn Java_tachiyomi_domain_chapter_service_RustChapterRecognition_nativeParseChapterNumbersBinary(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    request: JByteArray<'_>,
+) -> jbyteArray {
+    let bytes = jni_byte_array_arg(&mut env, &request);
+    let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let bytes = bytes?;
+        let items = komikku_domain::binary::decode_chapter_parse_request(&bytes)?;
+        let values: Vec<f64> = items
+            .iter()
+            .map(|item| komikku_domain::parse_chapter_number(&item.title, &item.name, item.known))
+            .collect();
+        Some(komikku_domain::binary::encode_chapter_parse_response(&values))
+    }))
+    .unwrap_or(None);
+    match output {
+        Some(bytes) => jni_byte_array_result(&mut env, &bytes),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Binary chapter-URL diff twin of `nativeDiffChapterUrls`.
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeDiffChapterUrlsBinary(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    request: JByteArray<'_>,
+) -> jbyteArray {
+    let bytes = jni_byte_array_arg(&mut env, &request);
+    let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let bytes = bytes?;
+        let (existing, fetched) = komikku_domain::binary::decode_diff_request(&bytes)?;
+        let diff = komikku_network::diff_chapter_urls(&existing, &fetched);
+        Some(komikku_domain::binary::encode_diff_response(
+            &diff.new_urls,
+            &diff.removed_urls,
+        ))
+    }))
+    .unwrap_or(None);
+    match output {
+        Some(bytes) => jni_byte_array_result(&mut env, &bytes),
+        None => std::ptr::null_mut(),
+    }
+}
+
+fn lib_index_lock() -> std::sync::MutexGuard<'static, komikku_domain::library_index::LibraryIndex> {
+    komikku_domain::library_index::shared_index()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Bulk snapshot sync for the in-memory library index. Returns 1 on
+/// success, 0 when Kotlin must fall back to its own search pipeline.
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeLibIndexSync(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    payload: JByteArray<'_>,
+) -> jint {
+    let bytes = jni_byte_array_arg(&mut env, &payload);
+    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let bytes = bytes?;
+        let entries = komikku_domain::library_index::decode_entries(&bytes)?;
+        lib_index_lock().replace_all(entries);
+        Some(())
+    }))
+    .unwrap_or(None);
+    if ok.is_some() { 1 } else { 0 }
+}
+
+/// Incremental upsert for the library index (same entry codec as sync).
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeLibIndexUpsert(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    payload: JByteArray<'_>,
+) -> jint {
+    let bytes = jni_byte_array_arg(&mut env, &payload);
+    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let bytes = bytes?;
+        let entries = komikku_domain::library_index::decode_entries(&bytes)?;
+        lib_index_lock().upsert(entries);
+        Some(())
+    }))
+    .unwrap_or(None);
+    if ok.is_some() { 1 } else { 0 }
+}
+
+/// Incremental delete for the library index (ids codec).
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeLibIndexDelete(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    payload: JByteArray<'_>,
+) -> jint {
+    let bytes = jni_byte_array_arg(&mut env, &payload);
+    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let bytes = bytes?;
+        let ids = komikku_domain::library_index::decode_ids(&bytes)?;
+        lib_index_lock().delete(&ids);
+        Some(())
+    }))
+    .unwrap_or(None);
+    if ok.is_some() { 1 } else { 0 }
+}
+
+/// Library-index search: binary request in, compact ordered id list out.
+/// Null when the index was never synced (Kotlin falls back).
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeLibIndexSearch(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    payload: JByteArray<'_>,
+) -> jbyteArray {
+    let bytes = jni_byte_array_arg(&mut env, &payload);
+    let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let bytes = bytes?;
+        let request = komikku_domain::library_index::decode_search_request(&bytes)?;
+        let index = lib_index_lock();
+        if index.is_empty() {
+            return None;
+        }
+        let ids = index.search(
+            &request.query,
+            request.sort_mode,
+            request.unread_only,
+            request.category_id,
+            request.source_id,
+        );
+        Some(komikku_domain::library_index::encode_ids(&ids))
+    }))
+    .unwrap_or(None);
+    match output {
+        Some(bytes) => jni_byte_array_result(&mut env, &bytes),
+        None => std::ptr::null_mut(),
+    }
+}
+
+static FETCH_ETAG_CACHE: OnceLock<Arc<Mutex<komikku_network::ETagCache>>> = OnceLock::new();
+
+fn fetch_etag_cache(path: &str) -> Option<&'static Arc<Mutex<komikku_network::ETagCache>>> {
+    if path.is_empty() {
+        return None;
+    }
+    Some(FETCH_ETAG_CACHE.get_or_init(|| {
+        Arc::new(Mutex::new(komikku_network::ETagCache::load(Path::new(path))))
+    }))
+}
+
+fn host_gate_for(host: &str, limit: usize, rate_per_sec: f64) -> Arc<HostGate> {
+    let hosts = HOSTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = hosts.lock().unwrap_or_else(|p| p.into_inner());
+    guard
+        .entry(host.to_string())
+        .or_insert_with(|| Arc::new(HostGate::new(limit.max(1), rate_per_sec)))
+        .clone()
+}
+
+/// Streaming single-page fetch for the online reader fast path: downloads
+/// `url` straight to `dest_path` (tmp + atomic rename inside
+/// `komikku-network`), reusing the downloader's per-host gates and the
+/// shared conditional-request cache. `headers_json` is a JSON array of
+/// `[name, value]` pairs resolved by Kotlin (source headers + WebView /
+/// CookieManager cookies). Returns small JSON; body bytes never cross JNI.
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeFetchToFile(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    url: JString<'_>,
+    dest_path: JString<'_>,
+    headers_json: JString<'_>,
+    etag_cache_path: JString<'_>,
+    per_host_limit: jint,
+    rate_per_host_per_sec: jni::sys::jdouble,
+) -> jstring {
+    let url = jni_string_arg(&mut env, &url);
+    let dest_path = jni_string_arg(&mut env, &dest_path);
+    let headers_json = jni_string_arg(&mut env, &headers_json);
+    let etag_cache_path = jni_string_arg(&mut env, &etag_cache_path);
+    let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let headers: Vec<(String, String)> =
+            serde_json::from_str(&headers_json).unwrap_or_default();
+        let cache = fetch_etag_cache(&etag_cache_path);
+        let host = komikku_network::host_of(&url);
+        let gate = host_gate_for(&host, per_host_limit.max(1) as usize, rate_per_host_per_sec);
+        let token = komikku_core::CancellationToken::new();
+        let runtime = komikku_core::shared_runtime();
+        let result = runtime.block_on(komikku_network::fetch_to_file(
+            &komikku_network::shared_client(8),
+            &url,
+            &headers,
+            Path::new(&dest_path),
+            cache,
+            Some(&gate),
+            &token,
+            &komikku_network::FetchOptions::default(),
+        ));
+        match result {
+            Ok(outcome) => {
+                if let Some(cache) = cache {
+                    if !etag_cache_path.is_empty() {
+                        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.save(Path::new(&etag_cache_path));
+                    }
+                }
+                serde_json::json!({
+                    "ok": true,
+                    "status": outcome.status,
+                    "bytes": outcome.bytes_written,
+                    "from304": outcome.from_cache_304,
+                })
+                .to_string()
+            }
+            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+        }
+    }))
+    .unwrap_or_else(|_| JNI_PANIC_JSON.to_string());
+    jni_string_result(&mut env, output)
+}
+
+// --- Archive fast path (Phase 8) + optimizer/thumbnail (Phase 11) JNI ---
+
+/// Lists a CBZ's entries from the cached central directory (names,
+/// methods, sizes, encryption flag) so the Kotlin reader can route
+/// STORE entries to the slice fast path without reparsing ZIP headers.
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeListCbzEntries(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    path: JString<'_>,
+) -> jstring {
+    let path = jni_string_arg(&mut env, &path);
+    let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match komikku_archive::cached_list_cbz(Path::new(&path)) {
+            Ok(entries) => {
+                let infos: Vec<serde_json::Value> = entries
+                    .iter()
+                    .map(|e| {
+                        serde_json::json!({
+                            "name": e.name,
+                            "method": e.method,
+                            "encrypted": e.is_encrypted(),
+                            "stored": e.is_stored(),
+                            "size": e.uncompressed_size,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({"ok": true, "entries": infos}).to_string()
+            }
+            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+        }
+    }))
+    .unwrap_or_else(|_| JNI_PANIC_JSON.to_string());
+    jni_string_result(&mut env, output)
+}
+
+/// Returns `(data_offset, byte_length)` for a plain STORE entry, or
+/// `stored: false` when the caller must use streaming extraction.
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeStoredEntrySlice(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    path: JString<'_>,
+    entry_name: JString<'_>,
+) -> jstring {
+    let path = jni_string_arg(&mut env, &path);
+    let entry_name = jni_string_arg(&mut env, &entry_name);
+    let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match komikku_archive::stored_entry_slice(Path::new(&path), &entry_name) {
+            Ok(Some((offset, len))) => {
+                serde_json::json!({"ok": true, "stored": true, "offset": offset, "length": len})
+                    .to_string()
+            }
+            Ok(None) => "{\"ok\":true,\"stored\":false}".to_string(),
+            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+        }
+    }))
+    .unwrap_or_else(|_| JNI_PANIC_JSON.to_string());
+    jni_string_result(&mut env, output)
+}
+
+/// CRC-verified fast extraction of one STORE entry to `dest_path`.
+/// `fast: false` means "not a stored entry, use the regular reader".
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeExtractStoredEntry(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    path: JString<'_>,
+    entry_name: JString<'_>,
+    dest_path: JString<'_>,
+) -> jstring {
+    let path = jni_string_arg(&mut env, &path);
+    let entry_name = jni_string_arg(&mut env, &entry_name);
+    let dest_path = jni_string_arg(&mut env, &dest_path);
+    let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match komikku_archive::extract_stored_entry(
+            Path::new(&path),
+            &entry_name,
+            Path::new(&dest_path),
+            cancellation(),
+        ) {
+            Ok(Some(bytes)) => {
+                serde_json::json!({"ok": true, "fast": true, "bytes": bytes}).to_string()
+            }
+            Ok(None) => "{\"ok\":true,\"fast\":false}".to_string(),
+            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+        }
+    }))
+    .unwrap_or_else(|_| JNI_PANIC_JSON.to_string());
+    jni_string_result(&mut env, output)
+}
+
+/// Warms the central-directory cache and the OS page cache for the next
+/// few entries (reader prefetch). `names_json` is a JSON string array.
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativePrefetchCbz(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    path: JString<'_>,
+    names_json: JString<'_>,
+) -> jstring {
+    let path = jni_string_arg(&mut env, &path);
+    let names_json = jni_string_arg(&mut env, &names_json);
+    let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let names: Vec<String> = serde_json::from_str(&names_json).unwrap_or_default();
+        let warmed = komikku_archive::prefetch_entries(Path::new(&path), &names);
+        serde_json::json!({"ok": true, "warmed": warmed}).to_string()
+    }))
+    .unwrap_or_else(|_| JNI_PANIC_JSON.to_string());
+    jni_string_result(&mut env, output)
+}
+
+/// Offline CBZ optimizer (user-triggered): crop and/or WebP transcode
+/// image entries, STORE-repack, CRC-verify, atomic rename. The original
+/// archive is untouched on any failure. `webp_quality < 0` disables
+/// transcoding.
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeOptimizeCbz(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    path: JString<'_>,
+    crop_margins: jboolean,
+    webp_quality: jint,
+) -> jstring {
+    let path = jni_string_arg(&mut env, &path);
+    let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let options = komikku_archive::OptimizeOptions {
+            crop_margins: crop_margins != 0,
+            webp_quality: if webp_quality >= 0 {
+                Some(webp_quality.clamp(1, 100) as u8)
+            } else {
+                None
+            },
+        };
+        match komikku_archive::optimize_cbz(Path::new(&path), &options, cancellation()) {
+            Ok(report) => serde_json::json!({
+                "ok": true,
+                "entries": report.entries,
+                "processed": report.processed,
+                "skipped": report.skipped,
+                "before": report.bytes_before,
+                "after": report.bytes_after,
+            })
+            .to_string(),
+            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+        }
+    }))
+    .unwrap_or_else(|_| JNI_PANIC_JSON.to_string());
+    jni_string_result(&mut env, output)
+}
+
+/// Cover thumbnail generation outside the JVM heap (Phase 11). Writes
+/// `dst_path` atomically; `ok: false` means Kotlin keeps its own cover
+/// loading path for this source.
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeMakeThumbnail(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    src_path: JString<'_>,
+    dst_path: JString<'_>,
+    max_width: jint,
+    max_height: jint,
+) -> jstring {
+    let src_path = jni_string_arg(&mut env, &src_path);
+    let dst_path = jni_string_arg(&mut env, &dst_path);
+    let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match komikku_image::make_thumbnail_from_file(
+            Path::new(&src_path),
+            Path::new(&dst_path),
+            max_width.max(1) as u32,
+            max_height.max(1) as u32,
+        ) {
+            Ok(report) => serde_json::json!({
+                "ok": true,
+                "width": report.width,
+                "height": report.height,
+                "bytes": report.bytes,
+            })
+            .to_string(),
+            Err(e) => serde_json::json!({"ok": false, "error": e}).to_string(),
+        }
+    }))
+    .unwrap_or_else(|_| JNI_PANIC_JSON.to_string());
     jni_string_result(&mut env, output)
 }
 

@@ -336,3 +336,18 @@
     <methods>;
 }
 # KMK <--
+
+# KMK -->
+# JNI bridges into libkomikku_downloader.so: R8 must not strip or rename the
+# native methods (the .so exports symbols mangled from these exact names).
+# -dontobfuscate already preserves names; these keeps prevent shrinking.
+-keepclassmembers class tachiyomi.domain.chapter.service.RustChapterRecognition {
+    <methods>;
+}
+-keepclassmembers class eu.kanade.tachiyomi.data.coil.RustPageFetcher {
+    <methods>;
+}
+-keepclassmembers class eu.kanade.tachiyomi.data.coil.RustPageFetcher$Factory {
+    <methods>;
+}
+# KMK <--

@@ -922,6 +922,19 @@ class Downloader(
             val dirPath = tmpDir.uri.path
             val outPath = mangaDir.uri.path?.let { "$it/$dirname.cbz" }
             if (dirPath != null && outPath != null && RustDownloader.archiveDirectory(dirPath, outPath)) {
+                // KMK -->
+                // Optional offline optimization (Phase 11, opt-in pref,
+                // default off): WebP-transcode oversized lossless pages
+                // and STORE-repack in Rust. Atomic + CRC-verified inside
+                // Rust; the just-archived CBZ is untouched on any failure.
+                if (downloadPreferences.rustCbzOptimizer.get()) {
+                    try {
+                        RustDownloader.optimizeCbz(outPath, cropMargins = false, webpQuality = 80)
+                    } catch (e: Throwable) {
+                        logcat(LogPriority.ERROR, e)
+                    }
+                }
+                // KMK <--
                 return
             }
         }

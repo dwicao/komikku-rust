@@ -6,3 +6,8 @@ description = "Header-only image inspection and processing plans for Komikku: PN
 license = "Apache-2.0"
 
 [dependencies]
+# Pixel decoding/encoding for thumbnails + the CBZ optimizer. Format set is
+# deliberately narrow (jpeg/png/webp/gif): AVIF/JXL/animated oddities stay on
+# the Android decode fallback paths.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+komikku-core = { path = "../komikku-core" }
