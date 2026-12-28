@@ -27,12 +27,16 @@ object RustChapterRecognition {
         try {
             System.loadLibrary("komikku_downloader")
             // KMK -->
-            Log.i(TAG, "rust: libkomikku_downloader loaded (domain bridge)")
+            // runCatching: android.util.Log is a throwing stub in host
+            // unit tests; logging must never break the fallback path.
+            runCatching { Log.i(TAG, "rust: libkomikku_downloader loaded (domain bridge)") }
             // KMK <--
             true
         } catch (e: Throwable) {
             // KMK -->
-            Log.w(TAG, "rust: libkomikku_downloader unavailable in domain bridge; Kotlin parser authoritative", e)
+            runCatching {
+                Log.w(TAG, "rust: libkomikku_downloader unavailable in domain bridge; Kotlin parser authoritative", e)
+            }
             // KMK <--
             false
         }
@@ -58,7 +62,9 @@ object RustChapterRecognition {
             val values = nativeParseChapterNumbersBinary(payload) ?: return null
             if (values.size != chapters.size) return null
             batchHits++
-            Log.i(TAG, "rust hits: chapterParseBatch=$batchHits (${chapters.size} chapters)")
+            // KMK -->
+            runCatching { Log.i(TAG, "rust hits: chapterParseBatch=$batchHits (${chapters.size} chapters)") }
+            // KMK <--
             values
         } catch (e: Throwable) {
             null
