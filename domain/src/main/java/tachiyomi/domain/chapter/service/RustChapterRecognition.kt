@@ -35,7 +35,7 @@ object RustChapterRecognition {
             )
             // Primitive double[] straight from Rust: no codec roundtrip.
             val values = nativeParseChapterNumbersBinary(payload)
-            if (!values.isNullOrEmpty()) return values[0]
+            if (values != null && values.size > 0) return values[0]
         } catch (e: Throwable) {
             // fall through to the JSON bridge
         }
