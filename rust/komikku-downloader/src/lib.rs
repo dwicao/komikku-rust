@@ -466,9 +466,9 @@ async fn download_page(
         index: page.index,
         result: PageResult::Stopped,
     };
-    let max_attempts = config.max_attempts.max(1);
+    let max_attempts = config.max_attempts.max(1) as u32;
 
-    for attempt in 1..=max_attempts as u32 {
+    for attempt in 1..=max_attempts {
         if STOP.load(Ordering::Relaxed) {
             return stopped();
         }
