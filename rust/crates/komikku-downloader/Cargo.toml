@@ -17,6 +17,7 @@ crate-type = ["cdylib", "rlib"]
 # <-- KMK
 [dependencies]
 komikku-core = { path = "../komikku-core" }
+log = "0.4"
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "stream", "gzip", "brotli", "http2"] }
 serde = { version = "1", features = ["derive"] }
