@@ -641,7 +641,7 @@ mod tests {
         bytes.extend_from_slice(b"IHDR");
         bytes.extend_from_slice(&width.to_be_bytes());
         bytes.extend_from_slice(&height.to_be_bytes());
-        bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&[8, 2, 0, 0, 0]); // bit depth, color type, compression, filter, interlace
         bytes.extend_from_slice(&[0, 0, 0, 0]); // IHDR CRC (unchecked)
         if animated {
             bytes.extend_from_slice(&8u32.to_be_bytes());
