@@ -69,6 +69,13 @@ object SettingsDownloadScreen : SearchableSettings {
                 subtitle = stringResource(MR.strings.pref_download_concurrent_pages_summary),
                 onValueChanged = { downloadPreferences.parallelPageLimit.set(it) },
             ),
+            // KMK -->
+            Preference.PreferenceItem.SwitchPreference(
+                preference = downloadPreferences.rustDownloadEngine,
+                title = stringResource(KMR.strings.rust_download_engine),
+                subtitle = stringResource(KMR.strings.rust_download_engine_summary),
+            ),
+            // KMK <--
             getDeleteChaptersGroup(
                 downloadPreferences = downloadPreferences,
                 categories = allCategories,

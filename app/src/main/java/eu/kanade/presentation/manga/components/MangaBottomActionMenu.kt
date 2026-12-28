@@ -342,6 +342,9 @@ fun LibraryBottomActionMenu(
                             onDismissRequest = { downloadExpanded = false },
                             onDownloadClicked = onDownloadClicked,
                             offset = BottomBarMenuDpOffset,
+                            // KMK -->
+                            showRangeAction = false,
+                            // KMK <--
                         )
                     }
                 }

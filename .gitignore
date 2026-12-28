@@ -21,3 +21,7 @@ local.properties
 /app/google-services.json
 *.jks
 app/standard/preview/*
+
+# KMK Rust downloader: .so files are built by GitHub CI into jniLibs; never commit them
+app/src/main/jniLibs/
+rust/**/target/

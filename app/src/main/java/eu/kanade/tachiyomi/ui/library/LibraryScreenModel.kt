@@ -903,6 +903,11 @@ class LibraryScreenModel(
             DownloadAction.NEXT_25_CHAPTERS -> downloadNextChapters(25)
             DownloadAction.UNREAD_CHAPTERS -> downloadNextChapters(null)
             DownloadAction.BOOKMARKED_CHAPTERS -> downloadBookmarkedChapters()
+            // KMK -->
+            // Range download is per manga and is not offered from the
+            // library multi-select menu (see DownloadDropdownMenu).
+            DownloadAction.RANGE_CHAPTERS -> Unit
+            // KMK <--
         }
         clearSelection()
     }

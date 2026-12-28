@@ -41,13 +41,17 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import logcat.LogPriority
 import mihon.core.archive.CbzCrypto
 import mihon.core.archive.ZipWriter
 import nl.adaptivity.xmlutil.serialization.XML
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Response
+import org.json.JSONArray
+import org.json.JSONObject
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.storage.extension
 import tachiyomi.core.common.util.lang.launchIO
@@ -147,6 +151,10 @@ class Downloader(
         pending.forEach { if (it.status != Download.State.QUEUE) it.status = Download.State.QUEUE }
 
         isPaused = false
+
+        // KMK -->
+        RustDownloader.requestStop(false)
+        // KMK <--
 
         launchDownloaderJob()
 
@@ -266,7 +274,14 @@ class Downloader(
             if (e is CancellationException) throw e
             logcat(LogPriority.ERROR, e)
             notifier.onError(e.message)
-            stop()
+            // KMK -->
+            // Isolate the failure to this chapter. Stopping the whole
+            // downloader here let one bad chapter abort a bulk queue.
+            download.status = Download.State.ERROR
+            if (areAllDownloadsFinished()) {
+                stop()
+            }
+            // KMK <--
         }
     }
 
@@ -274,6 +289,9 @@ class Downloader(
      * Destroys the downloader subscriptions.
      */
     private fun cancelDownloaderJob() {
+        // KMK -->
+        RustDownloader.requestStop(true)
+        // KMK <--
         downloaderJob?.cancel()
         downloaderJob = null
     }
@@ -400,28 +418,45 @@ class Downloader(
 
             download.status = Download.State.DOWNLOADING
 
-            // Start downloading images, consider we can have downloaded images already
-            pageList.asFlow().flatMapMerge(concurrency = downloadPreferences.parallelPageLimit.get()) { page ->
-                flow {
-                    // Fetch image URL if necessary
-                    if (page.imageUrl.isNullOrEmpty()) {
-                        page.status = Page.State.LoadPage
-                        try {
-                            page.imageUrl = download.source.getImageUrl(page)
-                        } catch (e: Throwable) {
-                            page.status = Page.State.Error(e)
+            // KMK -->
+            // The Rust engine needs a real filesystem path (it cannot write
+            // through SAF/content URIs), so it only runs for file-backed
+            // download directories. It also stays out of the way while
+            // data-saver rewriting of image URLs is active. Everything else
+            // keeps the classic Kotlin path below.
+            val useRustEngine = downloadPreferences.rustDownloadEngine.get() &&
+                dataSaver == DataSaver.NoOp &&
+                RustDownloader.isAvailable &&
+                tmpDir.uri.scheme == "file"
+            if (useRustEngine) {
+                downloadPagesWithRust(download, tmpDir)
+            } else {
+                // KMK <--
+                // Start downloading images, consider we can have downloaded images already
+                pageList.asFlow().flatMapMerge(concurrency = downloadPreferences.parallelPageLimit.get()) { page ->
+                    flow {
+                        // Fetch image URL if necessary
+                        if (page.imageUrl.isNullOrEmpty()) {
+                            page.status = Page.State.LoadPage
+                            try {
+                                page.imageUrl = download.source.getImageUrl(page)
+                            } catch (e: Throwable) {
+                                page.status = Page.State.Error(e)
+                            }
                         }
-                    }
 
-                    withIOContext { getOrDownloadImage(page, download, tmpDir, dataSaver) }
-                    emit(page)
+                        withIOContext { getOrDownloadImage(page, download, tmpDir, dataSaver) }
+                        emit(page)
+                    }
+                        .flowOn(Dispatchers.IO)
                 }
-                    .flowOn(Dispatchers.IO)
+                    .collect {
+                        // Do when page is downloaded.
+                        notifier.onProgressChange(download)
+                    }
+                // KMK -->
             }
-                .collect {
-                    // Do when page is downloaded.
-                    notifier.onProgressChange(download)
-                }
+            // KMK <--
 
             // Do after download completes
 
@@ -456,6 +491,215 @@ class Downloader(
             notifier.onError(error.message, download.chapter.name, download.manga.title, download.manga.id)
         }
     }
+
+    // KMK -->
+    /**
+     * Downloads a chapter's pages through the Rust engine.
+     *
+     * Kotlin still resolves every page request (image URL through the
+     * source, source headers plus cookies from the shared cookie jar) and
+     * copies reader-cache hits locally. Rust then fetches the remaining
+     * pages with per-host adaptive limiting and classified retries, and
+     * reports completion through a progress JSON file that is polled here
+     * so the existing progress notifications keep updating while the
+     * native call blocks an IO thread.
+     */
+    private suspend fun downloadPagesWithRust(download: Download, tmpDir: UniFile) {
+        val pages = download.pages ?: return
+        val digitCount = pages.size.toString().length.coerceAtLeast(3)
+        val existingNames = tmpDir.listFiles()?.mapNotNull { it.name }?.toSet().orEmpty()
+        val manifestPages = JSONArray()
+
+        for (page in pages) {
+            val filename = "%0${digitCount}d".format(Locale.ENGLISH, page.number)
+            val alreadyDownloaded = existingNames.any {
+                it.startsWith("$filename.") || it.startsWith("${filename}__001")
+            }
+            if (alreadyDownloaded) {
+                page.progress = 100
+                page.status = Page.State.Ready
+                continue
+            }
+            if (page.imageUrl.isNullOrEmpty()) {
+                page.status = Page.State.LoadPage
+                try {
+                    page.imageUrl = download.source.getImageUrl(page)
+                } catch (e: Throwable) {
+                    if (e is CancellationException) throw e
+                    page.status = Page.State.Error(e)
+                    continue
+                }
+            }
+            val imageUrl = page.imageUrl ?: continue
+            if (chapterCache.isImageInCache(imageUrl)) {
+                try {
+                    val file = copyImageFromCache(
+                        chapterCache.getImageFile(imageUrl),
+                        tmpDir,
+                        filename,
+                    )
+                    splitTallImageIfNeeded(page, tmpDir)
+                    page.uri = file.uri
+                    page.progress = 100
+                    page.status = Page.State.Ready
+                } catch (e: Throwable) {
+                    if (e is CancellationException) throw e
+                    page.progress = 0
+                    page.status = Page.State.Error(e)
+                }
+                continue
+            }
+            manifestPages.put(
+                JSONObject()
+                    .put("index", page.index)
+                    .put("url", imageUrl)
+                    .put("filename", filename)
+                    .put("headers", pageHeadersJson(download, imageUrl)),
+            )
+        }
+        if (manifestPages.length() == 0) {
+            notifier.onProgressChange(download)
+            return
+        }
+
+        val chapterKey = download.chapter.id.toString()
+        val manifestFile = File(context.cacheDir, "rust_download_$chapterKey.json")
+        val progressFile = File(context.cacheDir, "rust_download_${chapterKey}_progress.json")
+        progressFile.delete()
+        val globalLimit = (
+            downloadPreferences.parallelSourceLimit.get() *
+                downloadPreferences.parallelPageLimit.get()
+            ).coerceIn(1, 16)
+        val chapterDirPath = tmpDir.uri.path ?: ""
+        val manifest = JSONObject()
+            .put("global_limit", globalLimit)
+            .put("per_host_limit", downloadPreferences.parallelPageLimit.get().coerceIn(1, 6))
+            .put("rate_per_host_per_sec", 8.0)
+            .put("max_attempts", 4)
+            .put(
+                "chapters",
+                JSONArray().put(
+                    JSONObject()
+                        .put("id", chapterKey)
+                        .put("dir", chapterDirPath)
+                        .put("pages", manifestPages),
+                ),
+            )
+        manifestFile.writeText(manifest.toString())
+
+        val progressJob = scope.launch {
+            while (isActive) {
+                val completed = readRustCompletedIndices(progressFile)
+                if (completed.isNotEmpty()) {
+                    for (page in pages) {
+                        if (page.index in completed && page.status != Page.State.Ready) {
+                            page.progress = 100
+                            page.status = Page.State.Ready
+                        }
+                    }
+                    notifier.onProgressChange(download)
+                }
+                delay(250)
+            }
+        }
+        val resultJson = try {
+            withIOContext {
+                RustDownloader.download(manifestFile.absolutePath, progressFile.absolutePath)
+            }
+        } finally {
+            progressJob.cancel()
+        }
+        val result = try {
+            JSONObject(resultJson)
+        } catch (e: Exception) {
+            logcat(LogPriority.ERROR, e)
+            JSONObject()
+        }
+        if (result.optBoolean("stopped")) {
+            throw CancellationException("Rust download stopped")
+        }
+        val completedArray = result.optJSONArray("completed")
+        val completedIndices = if (completedArray == null) {
+            emptySet()
+        } else {
+            (0 until completedArray.length())
+                .mapNotNull { i -> completedArray.optJSONObject(i)?.optInt("p") }
+                .toSet()
+        }
+        for (page in pages) {
+            if (page.index !in completedIndices) continue
+            val filename = "%0${digitCount}d".format(Locale.ENGLISH, page.number)
+            val file = tmpDir.listFiles()?.firstOrNull {
+                it.name?.startsWith("$filename.") == true
+            }
+            if (file != null) {
+                splitTallImageIfNeeded(page, tmpDir)
+                page.uri = file.uri
+            }
+            page.progress = 100
+            page.status = Page.State.Ready
+        }
+        val failures = result.optJSONArray("failed")
+        if (failures != null) {
+            for (i in 0 until failures.length()) {
+                val failure = failures.optJSONObject(i) ?: continue
+                val page = pages.firstOrNull { it.index == failure.optInt("p") } ?: continue
+                val error = Exception(failure.optString("e", "Rust download failed"))
+                page.progress = 0
+                page.status = Page.State.Error(error)
+                notifier.onError(
+                    error.message,
+                    download.chapter.name,
+                    download.manga.title,
+                    download.manga.id,
+                )
+            }
+        }
+        notifier.onProgressChange(download)
+    }
+
+    private fun pageHeadersJson(download: Download, imageUrl: String): JSONArray {
+        val headers = JSONArray()
+        val sourceHeaders = download.source.headers
+        for (i in 0 until sourceHeaders.size) {
+            headers.put(
+                JSONArray()
+                    .put(sourceHeaders.name(i))
+                    .put(sourceHeaders.value(i)),
+            )
+        }
+        if (sourceHeaders.get("Cookie") == null) {
+            val cookies = try {
+                download.source.client.cookieJar.loadForRequest(imageUrl.toHttpUrl())
+            } catch (e: Exception) {
+                logcat(LogPriority.ERROR, e)
+                emptyList()
+            }
+            if (cookies.isNotEmpty()) {
+                val cookieHeader = cookies.joinToString("; ") { "${it.name}=${it.value}" }
+                headers.put(JSONArray().put("Cookie").put(cookieHeader))
+            }
+        }
+        return headers
+    }
+
+    private fun readRustCompletedIndices(progressFile: File): Set<Int> {
+        val text = try {
+            progressFile.readText()
+        } catch (e: Exception) {
+            return emptySet()
+        }
+        val completed = try {
+            JSONObject(text).optJSONArray("completed")
+        } catch (e: Exception) {
+            logcat(LogPriority.ERROR, e)
+            return emptySet()
+        } ?: return emptySet()
+        return (0 until completed.length())
+            .mapNotNull { i -> completed.optJSONObject(i)?.optInt("p") }
+            .toSet()
+    }
+    // KMK <--
 
     /**
      * Gets the image from the filesystem if it exists or downloads it otherwise.

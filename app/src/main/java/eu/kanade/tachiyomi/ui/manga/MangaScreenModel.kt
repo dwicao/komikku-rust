@@ -47,6 +47,7 @@ import eu.kanade.domain.track.service.TrackPreferences
 import eu.kanade.domain.ui.UiPreferences
 import eu.kanade.presentation.manga.DownloadAction
 import eu.kanade.presentation.manga.components.ChapterDownloadAction
+import eu.kanade.presentation.manga.components.DownloadRangePreview
 import eu.kanade.presentation.util.formattedMessage
 import eu.kanade.tachiyomi.data.coil.getBestColor
 import eu.kanade.tachiyomi.data.download.DownloadCache
@@ -128,6 +129,7 @@ import tachiyomi.domain.chapter.model.Chapter
 import tachiyomi.domain.chapter.model.ChapterUpdate
 import tachiyomi.domain.chapter.model.NoChaptersException
 import tachiyomi.domain.chapter.service.calculateChapterGap
+import tachiyomi.domain.chapter.service.filterByChapterRange
 import tachiyomi.domain.chapter.service.getChapterSort
 import tachiyomi.domain.library.service.LibraryPreferences
 import tachiyomi.domain.libraryUpdateError.interactor.DeleteLibraryUpdateErrors
@@ -1340,6 +1342,12 @@ class MangaScreenModel(
     }
 
     fun runDownloadAction(action: DownloadAction) {
+        // KMK -->
+        if (action == DownloadAction.RANGE_CHAPTERS) {
+            showDownloadRangeDialog()
+            return
+        }
+        // KMK <--
         val chaptersToDownload = when (action) {
             DownloadAction.NEXT_1_CHAPTER -> getUnreadChaptersSorted().take(1)
             DownloadAction.NEXT_5_CHAPTERS -> getUnreadChaptersSorted().take(5)
@@ -1347,11 +1355,52 @@ class MangaScreenModel(
             DownloadAction.NEXT_25_CHAPTERS -> getUnreadChaptersSorted().take(25)
             DownloadAction.UNREAD_CHAPTERS -> getUnreadChapters()
             DownloadAction.BOOKMARKED_CHAPTERS -> getBookmarkedChapters()
+            // KMK -->
+            DownloadAction.RANGE_CHAPTERS -> emptyList()
+            // KMK <--
         }
         if (chaptersToDownload.isNotEmpty()) {
             startDownload(chaptersToDownload, false)
         }
     }
+
+    // KMK -->
+    fun getDownloadRangePreview(
+        from: Double,
+        to: Double,
+        unreadOnly: Boolean,
+    ): DownloadRangePreview {
+        val candidates = getRangeCandidateChapters()
+        val matched = candidates.filterByChapterRange(from, to, unreadOnly)
+        return DownloadRangePreview(
+            count = matched.size,
+            firstChapterName = matched.firstOrNull()?.name,
+            lastChapterName = matched.lastOrNull()?.name,
+            unknownNumberCount = candidates.count { !it.isRecognizedNumber },
+        )
+    }
+
+    fun downloadChaptersInRange(from: Double, to: Double, unreadOnly: Boolean) {
+        val chaptersToDownload = getRangeCandidateChapters()
+            .filterByChapterRange(from, to, unreadOnly)
+        if (chaptersToDownload.isEmpty()) {
+            screenModelScope.launch {
+                snackbarHostState.showSnackbar(
+                    message = context.stringResource(KMR.strings.download_range_empty),
+                )
+            }
+            return
+        }
+        startDownload(chaptersToDownload, false)
+    }
+
+    private fun getRangeCandidateChapters(): List<Chapter> {
+        val chapterItems = if (skipFiltered) filteredChapters.orEmpty() else allChapters.orEmpty()
+        return chapterItems
+            .filter { (_, dlStatus) -> dlStatus == Download.State.NOT_DOWNLOADED }
+            .map { it.chapter }
+    }
+    // KMK <--
 
     private fun cancelDownload(chapterId: Long) {
         val activeDownload = downloadManager.getQueuedDownloadOrNull(chapterId) ?: return
@@ -1914,6 +1963,7 @@ class MangaScreenModel(
 
         // KMK -->
         data object ClearManga : Dialog
+        data object DownloadRange : Dialog
         // KMK <--
 
         data object SettingsSheet : Dialog
@@ -1928,6 +1978,12 @@ class MangaScreenModel(
     fun showDeleteChapterDialog(chapters: List<Chapter>) {
         updateSuccessState { it.copy(dialog = Dialog.DeleteChapters(chapters)) }
     }
+
+    // KMK -->
+    fun showDownloadRangeDialog() {
+        updateSuccessState { it.copy(dialog = Dialog.DownloadRange) }
+    }
+    // KMK <--
 
     fun showSettingsDialog() {
         updateSuccessState { it.copy(dialog = Dialog.SettingsSheet) }
