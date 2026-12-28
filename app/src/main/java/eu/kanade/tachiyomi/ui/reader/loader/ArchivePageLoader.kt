@@ -85,7 +85,7 @@ internal class ArchivePageLoader(
         entryNames = sortedEntries.map { it.name }
         sortedEntries
             .mapIndexed { i, entry ->
-            // KMK <--
+                // KMK <--
                 // SY -->
                 val imageBytesDeferred: Deferred<ByteArray>? =
                     when (readerPreferences.archiveReaderMode.get()) {
