@@ -393,7 +393,7 @@ open class ReaderPageImageView @JvmOverloads constructor(
                         coilDisposable?.dispose()
                         coilDisposable = context.imageLoader.enqueue(request)
                     }
-                    // KMK <--
+                // KMK <--
             }
             else -> {
                 throw IllegalArgumentException("Not implemented for class ${data::class.simpleName}")

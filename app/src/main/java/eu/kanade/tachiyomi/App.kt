@@ -337,11 +337,15 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
             val stackTrace = Thread.currentThread().stackTrace
             val isChromiumCall = stackTrace.any { trace ->
                 val className = trace.className
-                (className.equals("org.chromium.base.buildinfo", ignoreCase = true) ||
-                    className.equals("org.chromium.base.apkinfo", ignoreCase = true)) &&
-                    (trace.methodName.equals("getAll", ignoreCase = true) ||
-                        trace.methodName.equals("getPackageName", ignoreCase = true) ||
-                        trace.methodName == "<init>")
+                (
+                    className.equals("org.chromium.base.buildinfo", ignoreCase = true) ||
+                        className.equals("org.chromium.base.apkinfo", ignoreCase = true)
+                    ) &&
+                    (
+                        trace.methodName.equals("getAll", ignoreCase = true) ||
+                            trace.methodName.equals("getPackageName", ignoreCase = true) ||
+                            trace.methodName == "<init>"
+                        )
             }
             // KMK <--
 

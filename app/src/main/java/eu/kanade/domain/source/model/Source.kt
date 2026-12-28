@@ -32,7 +32,7 @@ val Source.icon: ImageBitmap?
             icon
         }
     }
-    // KMK <--
+// KMK <--
 
 // AM (BROWSE) -->
 // Add an extra property to Source for it to get access to ExtensionManager

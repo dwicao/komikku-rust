@@ -2228,7 +2228,7 @@ class MangaScreenModel(
                     .filter { applyFilter(downloadedFilter) { it.isDownloaded || isLocalManga } }
                     // KMK -->
                     .sortedWith { (chapter1), (chapter2) -> chapterSort.invoke(chapter1, chapter2) }
-                    // KMK <--
+                // KMK <--
             }
         }
     }
