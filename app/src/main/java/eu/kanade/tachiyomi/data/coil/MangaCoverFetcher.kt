@@ -132,13 +132,15 @@ class MangaCoverFetcher(
      * detail-sized requests and every Rust failure mode.
      */
     private fun rustThumbnail(file: File): File? {
-        if (!RustDownloader.isAvailable) return null
         val requestedWidth = options.size.width.pxOrElse { Int.MAX_VALUE }
         val requestedHeight = options.size.height.pxOrElse { Int.MAX_VALUE }
         val requested = maxOf(requestedWidth, requestedHeight)
         if (requested <= 0 || requested > 1024) return null
         val thumb = File(file.parentFile, file.name + ".rustthumb.jpg")
+        // Pure disk check first: an existing thumbnail never needs JNI
+        // (nor even the native library) to be served.
         if (thumb.exists() && thumb.length() > 0) return thumb
+        if (!RustDownloader.isAvailable) return null
         return try {
             if (RustDownloader.makeThumbnail(file.absolutePath, thumb.absolutePath, 640, 640)) {
                 thumb

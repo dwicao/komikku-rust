@@ -18,6 +18,8 @@ import mihon.core.archive.ArchiveReader
 import tachiyomi.core.common.util.system.ImageUtil
 import uy.kohesive.injekt.injectLazy
 import java.io.File
+import java.io.InputStream
+import java.io.RandomAccessFile
 
 /**
  * Loader used to load a chapter from an archive file.
@@ -33,6 +35,11 @@ internal class ArchivePageLoader(
 
     // KMK -->
     private var entryNames: List<String> = emptyList()
+
+    // Rust binary batch listing (one call per chapter open): STORE
+    // payload offsets for zero-copy slice reads. Null for SAF archives,
+    // encrypted archives, and every Rust failure.
+    private var batchEntries: Map<String, RustDownloader.CbzEntry>? = null
     // KMK <--
     // SY -->
     private val mutex = Mutex()
@@ -83,6 +90,15 @@ internal class ArchivePageLoader(
             .sortedWith { f1, f2 -> f1.name.compareToCaseInsensitiveNaturalOrder(f2.name) }
             .toList()
         entryNames = sortedEntries.map { it.name }
+        // KMK -->
+        batchEntries = archiveFile?.let { archive ->
+            if (reader.encrypted) {
+                null
+            } else {
+                RustDownloader.listCbzEntriesBinary(archive.absolutePath)?.associateBy { it.name }
+            }
+        }
+        // KMK <--
         sortedEntries
             .mapIndexed { i, entry ->
                 // KMK <--
@@ -107,11 +123,12 @@ internal class ArchivePageLoader(
                     // SY -->
                     stream = {
                         // KMK -->
-                        // Rust STORE slice fast path (Phase 8): cached
-                        // central directory + positional copy. DEFLATE,
-                        // encrypted and SAF archives decline inside Rust
-                        // and keep the mmap/libarchive stream below.
-                        rustExtractedFile(entry.name)?.inputStream()
+                        // Rust STORE slice fast path: zero-copy bounded
+                        // positional read from the archive file (binary
+                        // batch offsets). DEFLATE falls back to Rust
+                        // extraction, everything else to the mmap reader.
+                        rustSliceStream(entry.name)
+                            ?: rustExtractedFile(entry.name)?.inputStream()
                             ?: imageBytes?.copyOf()?.inputStream()
                             ?: reader.getInputStream(entry.name)!!
                         // KMK <--
@@ -143,6 +160,24 @@ internal class ArchivePageLoader(
 
     // KMK -->
     /**
+     * Bounded positional stream over one STORE entry's payload inside
+     * the archive file: no temp-file extraction and no page bytes held
+     * in Rust memory. Null for DEFLATE/encrypted/unknown entries and
+     * every bounds or IO failure (the next fallback then runs).
+     */
+    private fun rustSliceStream(entryName: String): InputStream? {
+        val archive = archiveFile ?: return null
+        if (reader.encrypted || !RustDownloader.isAvailable) return null
+        val entry = batchEntries?.get(entryName) ?: return null
+        if (!entry.stored || entry.encrypted) return null
+        return try {
+            SliceInputStream(archive, entry.dataOffset, entry.compressedSize)
+        } catch (e: Throwable) {
+            null
+        }
+    }
+
+    /**
      * Extracts one STORE entry through Rust into the reader tmp dir.
      * Returns null for every ineligible case (SAF path, encrypted archive,
      * DEFLATE entry, Rust unavailable/failure) so the caller keeps the
@@ -173,3 +208,45 @@ internal class ArchivePageLoader(
         // SY <--
     }
 }
+
+// KMK -->
+/**
+ * Read-only bounded stream over `[offset, offset + length)` of a file,
+ * using positional reads only. Construction validates the range
+ * against the live file size, so truncated archives fail fast here
+ * instead of mid-decode.
+ */
+private class SliceInputStream(file: File, offset: Long, length: Long) : InputStream() {
+
+    init {
+        val fileLength = file.length()
+        require(offset >= 0 && length >= 0 && offset + length <= fileLength) {
+            "slice out of bounds: offset=$offset length=$length file=$fileLength"
+        }
+    }
+
+    private val input = RandomAccessFile(file, "r").also { it.seek(offset) }
+
+    private var remaining = length
+
+    override fun read(): Int {
+        val buffer = ByteArray(1)
+        val read = read(buffer, 0, 1)
+        return if (read < 0) -1 else buffer[0].toInt() and 0xFF
+    }
+
+    override fun read(buffer: ByteArray, off: Int, len: Int): Int {
+        if (remaining <= 0L) return -1
+        val toRead = minOf(len.toLong(), remaining).toInt()
+        val read = input.read(buffer, off, toRead)
+        if (read > 0) remaining -= read
+        return read
+    }
+
+    override fun available(): Int = minOf(remaining, Int.MAX_VALUE.toLong()).toInt()
+
+    override fun close() {
+        input.close()
+    }
+}
+// KMK <--

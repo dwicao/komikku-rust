@@ -508,6 +508,21 @@ abstract class HttpSource : CatalogueSource {
         return GET(page.imageUrl!!, headers)
     }
 
+    // KMK -->
+    /**
+     * Headers of the (possibly overridden) [imageRequest] for [page],
+     * exposed so the Rust online-reader fetcher can forward exactly
+     * what OkHttp would send (per-page Referer/User-Agent overrides
+     * included). Only plain GET requests are forwardable: anything
+     * else throws, and callers must keep the OkHttp path for it.
+     */
+    fun imageRequestHeaders(page: Page): Headers {
+        val request = imageRequest(page)
+        require(request.method == "GET") { "imageRequest must be GET for header forwarding" }
+        return request.headers
+    }
+    // KMK <--
+
     /**
      * Assigns the url of the chapter without the scheme and domain. It saves some redundancy from
      * database and the urls could still work after a domain change.

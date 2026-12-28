@@ -58,31 +58,13 @@ impl From<io::Error> for ArchiveError {
 pub type ArchiveResult<T> = Result<T, ArchiveError>;
 
 // ---------------------------------------------------------------------------
-// CRC-32 (IEEE, table-driven)
+// CRC-32 (IEEE) via crc32fast: runtime-detected ARM64 CRC32 instructions on
+// supported cores (no -C target-cpu=native needed), portable fallback elsewhere.
 // ---------------------------------------------------------------------------
 
-const CRC_TABLE: [u32; 256] = build_crc_table();
-
-const fn build_crc_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut n = 0;
-    while n < 256 {
-        let mut c = n as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 };
-            k += 1;
-        }
-        table[n] = c;
-        n += 1;
-    }
-    table
-}
-
 /// Incremental CRC-32 hasher.
-#[derive(Clone)]
 pub struct Crc32 {
-    state: u32,
+    hasher: crc32fast::Hasher,
 }
 
 impl Default for Crc32 {
@@ -93,19 +75,17 @@ impl Default for Crc32 {
 
 impl Crc32 {
     pub fn new() -> Self {
-        Self { state: 0xFFFF_FFFF }
+        Self {
+            hasher: crc32fast::Hasher::new(),
+        }
     }
 
     pub fn update(&mut self, data: &[u8]) {
-        let mut crc = self.state;
-        for &byte in data {
-            crc = CRC_TABLE[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8);
-        }
-        self.state = crc;
+        self.hasher.update(data);
     }
 
     pub fn finalize(&self) -> u32 {
-        self.state ^ 0xFFFF_FFFF
+        self.hasher.clone().finalize()
     }
 }
 
@@ -715,6 +695,50 @@ pub fn stored_entry_slice(path: &Path, entry_name: &str) -> ArchiveResult<Option
     Ok(Some((offset, entry.compressed_size as u64)))
 }
 
+/// One entry of a [batch_list_cbz] result: everything the reader needs to
+/// open the page with a direct bounded slice read (STORE) or to fall back
+/// to streaming extraction (everything else), from a single JNI batch call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchEntryInfo {
+    pub name: String,
+    pub method: u16,
+    pub encrypted: bool,
+    pub stored: bool,
+    /// Absolute payload offset inside the archive file; 0 unless `stored`.
+    pub data_offset: u64,
+    pub compressed_size: u32,
+    pub uncompressed_size: u32,
+    pub crc32: u32,
+}
+
+/// Lists every entry of a CBZ with payload offsets resolved up front
+/// (one small local-header read per STORE entry), behind the CD cache.
+/// This replaces per-page JSON list/slice roundtrips at chapter open.
+pub fn batch_list_cbz(path: &Path) -> ArchiveResult<Vec<BatchEntryInfo>> {
+    let entries = cached_list_cbz(path)?;
+    let mut file = std::fs::File::open(path)?;
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries.iter() {
+        let stored = entry.is_stored();
+        let data_offset = if stored {
+            entry_data_offset(&mut file, entry)?
+        } else {
+            0
+        };
+        out.push(BatchEntryInfo {
+            name: entry.name.clone(),
+            method: entry.method,
+            encrypted: entry.is_encrypted(),
+            stored,
+            data_offset,
+            compressed_size: entry.compressed_size,
+            uncompressed_size: entry.uncompressed_size,
+            crc32: entry.crc32,
+        });
+    }
+    Ok(out)
+}
+
 /// Fast-path extraction for STORE entries: cached directory lookup plus a
 /// bounded positional copy (no decompression, no CD reparse), still
 /// CRC-verified and atomic (`<dest>.tmp` + rename). Returns `Ok(None)`
@@ -798,6 +822,27 @@ pub fn prefetch_entries(path: &Path, names: &[String]) -> usize {
         let Ok(offset) = entry_data_offset(&mut file, entry) else {
             continue;
         };
+        // Preferred: ask the kernel to pull the range into the page cache
+        // without copying megabytes into this process's heap. Falls back
+        // to the bounded probe read on any platform/error.
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: plain syscall on our own fd with in-bounds offset/len
+            // from the verified central directory; result is a plain int.
+            let rc = unsafe {
+                libc::posix_fadvise(
+                    file.as_raw_fd(),
+                    offset as libc::off_t,
+                    entry.compressed_size as libc::off_t,
+                    libc::POSIX_FADV_WILLNEED,
+                )
+            };
+            if rc == 0 {
+                warmed += 1;
+                continue;
+            }
+        }
         if file.seek(SeekFrom::Start(offset)).is_ok()
             && file.read(&mut probe).unwrap_or(0) > 0
         {
@@ -846,8 +891,18 @@ pub struct OptimizeReport {
 /// they are copied through raw.
 const OPTIMIZE_MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
 
+/// One planned entry of a streaming STORE rewrite: processed bytes held
+/// in memory (bounded by [OPTIMIZE_MAX_ENTRY_BYTES]), a direct slice of
+/// the source archive (zero-copy passthrough), or a streaming reader
+/// (DEFLATE passthrough, decompressed on the fly).
+enum EntrySource {
+    Bytes(Vec<u8>),
+    Slice { path: PathBuf, offset: u64, len: u64 },
+    Stream(Box<dyn Read + Send>),
+}
+
 fn write_store_items(
-    items: &[(String, PathBuf)],
+    items: Vec<(String, EntrySource)>,
     tmp_path: &Path,
     token: &komikku_core::CancellationToken,
 ) -> ArchiveResult<ArchiveStats> {
@@ -875,7 +930,15 @@ fn write_store_items(
         }
         let local_offset = writer.position as u32;
         writer.write_all(&local_header(name_bytes))?;
-        let mut input = std::fs::File::open(source)?;
+        let mut input: Box<dyn Read + Send> = match source {
+            EntrySource::Bytes(bytes) => Box::new(io::Cursor::new(bytes)),
+            EntrySource::Slice { path, offset, len } => {
+                let mut file = std::fs::File::open(&path)?;
+                file.seek(SeekFrom::Start(offset))?;
+                Box::new(file.take(len))
+            }
+            EntrySource::Stream(reader) => reader,
+        };
         let mut crc = Crc32::new();
         let mut size: u64 = 0;
         loop {
@@ -944,12 +1007,39 @@ fn with_extension(name: &str, ext: &str) -> String {
     }
 }
 
-/// Rewrites a file-backed CBZ through a temp directory: entries are
-/// extracted, image entries optionally cropped/transcoded (smaller wins,
-/// animated/oversized/undecodable entries copy through), then the archive
-/// is rewritten as STORE entries to a sibling tmp file, CRC-verified, and
-/// atomically renamed over the original. Cancellation or any failure
-/// leaves the original byte-identical. Encrypted archives are refused.
+/// Reads one entry's decompressed bytes, refusing to allocate beyond
+/// `max_bytes`: returns `Ok(None)` when the entry grows past the cap
+/// (zip-bomb guard; the caller streams it through untouched instead).
+fn read_entry_bytes_bounded(
+    path: &Path,
+    entry: &ArchiveEntryInfo,
+    max_bytes: u64,
+) -> ArchiveResult<Option<Vec<u8>>> {
+    let mut reader = open_entry_reader(path, entry)?;
+    let mut out = Vec::with_capacity(entry.uncompressed_size.min(max_bytes as u32) as usize);
+    let mut buffer = vec![0u8; BUFFER_SIZE];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        if out.len() as u64 + read as u64 > max_bytes {
+            return Ok(None);
+        }
+        out.extend_from_slice(&buffer[..read]);
+    }
+    Ok(Some(out))
+}
+
+/// Streaming single-pass CBZ rewrite: entries are read from the source
+/// archive (bounded buffers only), image entries optionally
+/// cropped/transcoded in memory (smaller wins; animated/oversized/
+/// undecodable entries — including uncropped JPEGs — stream through
+/// untouched), and written straight into a sibling tmp archive with
+/// data-descriptor + central-directory CRCs. The tmp file is
+/// CRC-verified and atomically renamed over the original; cancellation
+/// or any failure deletes the tmp file and leaves the original
+/// byte-identical. Encrypted archives are refused.
 pub fn optimize_cbz(
     path: &Path,
     options: &OptimizeOptions,
@@ -962,13 +1052,6 @@ pub fn optimize_cbz(
         ));
     }
     let bytes_before = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let work_dir = {
-        let mut text = path.as_os_str().to_os_string();
-        text.push(".optimize-tmp");
-        PathBuf::from(text)
-    };
-    let _ = std::fs::remove_dir_all(&work_dir);
-    std::fs::create_dir_all(&work_dir)?;
 
     let process_options = komikku_image::ProcessOptions {
         crop_margins: options.crop_margins,
@@ -976,58 +1059,61 @@ pub fn optimize_cbz(
         ..komikku_image::ProcessOptions::default()
     };
 
-    let mut items: Vec<(String, PathBuf)> = Vec::with_capacity(entries.len());
+    // Streaming single pass: no temp-directory extraction. Each entry is
+    // either processed in memory (bounded), streamed straight from its
+    // source slice (STORE passthrough, zero extra flash writes), or
+    // streamed through the DEFLATE decoder into the STORE rewrite.
     let mut report = OptimizeReport {
         entries: entries.len(),
         bytes_before,
         ..Default::default()
     };
-    let mut result: ArchiveResult<()> = Ok(());
-    for (index, entry) in entries.iter().enumerate() {
+    let mut planned: Vec<(String, EntrySource)> = Vec::with_capacity(entries.len());
+    let mut offset_file = std::fs::File::open(path)?;
+    for entry in entries.iter() {
         if token.is_cancelled() {
-            result = Err(ArchiveError::Cancelled);
-            break;
+            return Err(ArchiveError::Cancelled);
         }
         if entry.name.ends_with('/') {
             continue; // directory entries are implicit in file names
         }
-        let work_file = work_dir.join(format!("{index:04}.bin"));
-        match extract_entry_to_path(path, &entry.name, &work_file, token) {
-            Ok(_) => {}
-            Err(e) => {
-                result = Err(e);
-                break;
-            }
-        }
         let mut final_name = entry.name.clone();
-        let mut processed = false;
+        let mut source: Option<EntrySource> = None;
         if u64::from(entry.uncompressed_size) <= OPTIMIZE_MAX_ENTRY_BYTES {
-            if let Ok(raw) = std::fs::read(&work_file) {
+            if let Ok(Some(raw)) = read_entry_bytes_bounded(path, entry, OPTIMIZE_MAX_ENTRY_BYTES) {
                 if let Some(optimized) = komikku_image::process_image_bytes(&raw, &process_options) {
                     if let Some(info) = komikku_image::probe_bytes(&optimized) {
-                        if let Err(e) = std::fs::write(&work_file, &optimized) {
-                            result = Err(ArchiveError::Io(e));
-                            break;
-                        }
                         if info.format == "webp" && !final_name.ends_with(".webp") {
                             final_name = with_extension(&entry.name, "webp");
                         }
-                        processed = true;
+                        source = Some(EntrySource::Bytes(optimized));
                     }
                 }
             }
+        }
+        let processed = source.is_some();
+        if source.is_none() {
+            source = Some(if entry.is_stored() {
+                EntrySource::Slice {
+                    path: path.to_path_buf(),
+                    offset: entry_data_offset(&mut offset_file, entry)?,
+                    len: u64::from(entry.compressed_size),
+                }
+            } else {
+                EntrySource::Stream(open_entry_reader(path, entry)?)
+            });
         }
         if processed {
             report.processed += 1;
         } else {
             report.skipped += 1;
         }
-        items.push((final_name, work_file));
+        planned.push((final_name, source.unwrap()));
     }
 
     // De-collide final names created by extension changes.
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (name, _) in items.iter_mut() {
+    for (name, _) in planned.iter_mut() {
         if !seen.insert(name.clone()) {
             let mut suffix = 1u32;
             loop {
@@ -1049,27 +1135,24 @@ pub fn optimize_cbz(
         }
     }
 
-    if result.is_ok() {
-        let tmp_path = sibling_tmp(path);
-        result = write_store_items(&items, &tmp_path, token)
-            .and_then(|_| verify_cbz(&tmp_path, token))
-            .and_then(|verify| {
-                if verify.bad_entries.is_empty() && verify.ok_entries == items.len() {
-                    std::fs::rename(&tmp_path, path).map_err(ArchiveError::Io)
-                } else {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    Err(ArchiveError::InvalidZip(
-                        "optimized archive failed CRC verification".to_string(),
-                    ))
-                }
-            });
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp_path);
-        }
+    let entry_count = planned.len();
+    let tmp_path = sibling_tmp(path);
+    let result = write_store_items(planned, &tmp_path, token)
+        .and_then(|_| verify_cbz(&tmp_path, token))
+        .and_then(|verify| {
+            if verify.bad_entries.is_empty() && verify.ok_entries == entry_count {
+                std::fs::rename(&tmp_path, path).map_err(ArchiveError::Io)
+            } else {
+                Err(ArchiveError::InvalidZip(
+                    "optimized archive failed CRC verification".to_string(),
+                ))
+            }
+        });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
-
-    let _ = std::fs::remove_dir_all(&work_dir);
     result?;
+
     report.bytes_after = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     Ok(report)
 }
@@ -1639,6 +1722,57 @@ mod tests {
         assert_eq!(std::fs::read(&cbz).expect("after bytes"), original);
         assert!(!root.join("chapter.cbz.tmp").exists());
         assert!(!root.join("chapter.cbz.optimize-tmp").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn crc32fast_matches_standard_check_vectors() {
+        // ISO 3309 check value for "123456789".
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b""), 0);
+        // Incremental updates (incl. odd splits) match the one-shot value.
+        let mut crc = Crc32::new();
+        for chunk in [&b"123"[..], &b"4567"[..], &b"89"[..]] {
+            crc.update(chunk);
+        }
+        assert_eq!(crc.finalize(), 0xCBF4_3926);
+        // finalize() is non-consuming: repeated calls agree.
+        assert_eq!(crc.finalize(), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn optimizer_passes_jpeg_through_untouched() {
+        let root = fresh_dir("komikku-archive-optimize-jpeg");
+        let chapter = root.join("chapter");
+        std::fs::create_dir_all(&chapter).expect("chapter dir");
+        // A real JPEG page (encoded here so the passthrough is exercised
+        // against genuine JPEG bytes, not a mislabeled PNG).
+        let page = image::DynamicImage::new_rgb8(32, 32);
+        let mut jpeg = Vec::new();
+        page.write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .expect("encode jpeg");
+        std::fs::write(chapter.join("000.jpg"), &jpeg).expect("page");
+        std::fs::write(
+            chapter.join("ComicInfo.xml"),
+            "<ComicInfo><Series>S</Series></ComicInfo>",
+        )
+        .expect("comicinfo");
+        let cbz = root.join("chapter.cbz");
+        write_cbz_from_dir(&chapter, &cbz, &token()).expect("write");
+
+        let options = OptimizeOptions {
+            crop_margins: false,
+            webp_quality: Some(80),
+        };
+        let report = optimize_cbz(&cbz, &options, &token()).expect("optimize");
+        assert_eq!(report.processed, 0, "uncropped JPEG must not be re-encoded");
+        assert_eq!(report.skipped, 2);
+
+        let entries = list_cbz(&cbz).expect("list");
+        assert!(entries.iter().any(|e| e.name == "000.jpg"));
+        let out = root.join("page-out.jpg");
+        extract_stored_entry(&cbz, "000.jpg", &out, &token()).expect("extract");
+        assert_eq!(std::fs::read(&out).expect("bytes"), jpeg);
         let _ = std::fs::remove_dir_all(&root);
     }
 

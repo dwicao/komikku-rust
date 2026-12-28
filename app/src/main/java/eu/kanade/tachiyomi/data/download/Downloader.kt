@@ -590,7 +590,14 @@ class Downloader(
 
         val progressJob = scope.launch {
             while (isActive) {
-                val completed = readRustCompletedIndices(progressFile)
+                // KMK -->
+                // In-memory Rust snapshots first (no per-tick flash
+                // writes any more); the progress file is only a
+                // fallback for the brief window before registration.
+                val completed = RustDownloader.pollProgress(manifestFile.absolutePath)
+                    ?.let { readRustCompletedIndicesFromJson(it) }
+                    ?: readRustCompletedIndices(progressFile)
+                // KMK <--
                 if (completed.isNotEmpty()) {
                     for (page in pages) {
                         if (page.index in completed && page.status != Page.State.Ready) {
@@ -609,6 +616,10 @@ class Downloader(
             }
         } finally {
             progressJob.cancel()
+            // KMK -->
+            // Terminal ack: evict the finished in-memory snapshot.
+            RustDownloader.pollProgress(manifestFile.absolutePath, ack = true)
+            // KMK <--
         }
         val result = try {
             JSONObject(resultJson)
@@ -690,6 +701,10 @@ class Downloader(
         } catch (e: Exception) {
             return emptySet()
         }
+        return readRustCompletedIndicesFromJson(text)
+    }
+
+    private fun readRustCompletedIndicesFromJson(text: String): Set<Int> {
         val completed = try {
             JSONObject(text).optJSONArray("completed")
         } catch (e: Exception) {

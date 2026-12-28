@@ -24,8 +24,35 @@ members = [
 
 # Shared release tuning for every crate. Full LTO is reserved for the
 # release workflow; thin LTO keeps intermediate CI builds affordable.
+# Unwind semantics stay active (no panic = "abort") so the JNI layer can
+# catch_unwind every entry point instead of crashing the JVM.
 [profile.release]
 opt-level = 3
 codegen-units = 1
 lto = "thin"
 strip = true
+
+# Per-package overrides (root workspace only — Cargo ignores these in
+# member manifests for non-root members). Hot pixel/archive/search code
+# stays at opt-level 3; cold glue and JSON stay size-optimized to keep
+# the .so trim without giving up speed where it matters.
+[profile.release.package.komikku-image]
+opt-level = 3
+
+[profile.release.package.komikku-archive]
+opt-level = 3
+
+[profile.release.package.komikku-domain]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.komikku-backup]
+opt-level = "s"
+
+[profile.release.package.komikku-downloader]
+opt-level = "s"
+
+[profile.release.package.serde_json]
+opt-level = "s"

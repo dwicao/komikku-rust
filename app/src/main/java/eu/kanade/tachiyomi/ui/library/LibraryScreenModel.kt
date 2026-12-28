@@ -1252,14 +1252,16 @@ class LibraryScreenModel(
                 .associateBy { it.id }
             // KMK -->
             // Rust library-index fast path (Phase 9): plain-text queries only.
-            // Any field operator, exclusion, namespace component, tracker
+            // Any field operator, namespace component, tracker
             // filter, or metadata source keeps the Kotlin engine below.
+            // Simple `-word` exclusions are handled by the Rust index
+            // (validated again inside RustLibraryIndex.search).
             if (
                 loggedInTrackServices.isEmpty() &&
                 !query.startsWith("id:", true) &&
                 !query.startsWith("src:", true) &&
                 parsedQuery.isNotEmpty() &&
-                parsedQuery.all { it is Text && !it.excluded } &&
+                parsedQuery.all { it is Text } &&
                 // Pure-numeric queries can mean "match the source id" in
                 // the Kotlin engine; the Rust index cannot express that.
                 parsedQuery.none { (it as Text).asQuery().all(Char::isDigit) } &&

@@ -444,6 +444,11 @@ pub struct FetchOutcome {
 pub enum FetchError {
     Http { status: u16, message: String },
     Network(String),
+    /// TLS certificate verification failed (e.g. self-signed LAN server).
+    /// TLS verification is never relaxed here: the caller should delegate
+    /// to Kotlin/OkHttp, which may have its own trust policy for LAN
+    /// sources. Never retried — the same certificate will fail again.
+    Tls(String),
     Io(std::io::Error),
     Cancelled,
 }
@@ -453,10 +458,77 @@ impl std::fmt::Display for FetchError {
         match self {
             FetchError::Http { status, message } => write!(f, "HTTP {status}: {message}"),
             FetchError::Network(message) => write!(f, "network: {message}"),
+            FetchError::Tls(message) => write!(f, "tls: {message}"),
             FetchError::Io(e) => write!(f, "io: {e}"),
             FetchError::Cancelled => write!(f, "cancelled"),
         }
     }
+}
+
+/// True when a reqwest error chain describes a TLS certificate problem
+/// (unknown issuer / self-signed / expired / rustls-webpki rejection).
+/// Generic handshake failures are deliberately excluded so transient
+/// network resets still take the normal retry path.
+pub fn is_certificate_error(error: &reqwest::Error) -> bool {
+    use std::error::Error as _;
+
+    fn chain_matches(source: &(dyn std::error::Error + 'static)) -> bool {
+        let text = source.to_string().to_ascii_lowercase();
+        const MARKERS: [&str; 10] = [
+            "certificate",
+            "unknown issuer",
+            "invalid peer",
+            "self-signed",
+            "self signed",
+            "rustls",
+            "webpki",
+            "bad record mac",
+            "not valid yet",
+            "expired",
+        ];
+        if MARKERS.iter().any(|m| text.contains(m)) {
+            return true;
+        }
+        match source.source() {
+            Some(inner) => chain_matches(inner),
+            None => false,
+        }
+    }
+    if error.is_builder() {
+        return false;
+    }
+    let text = error.to_string().to_ascii_lowercase();
+    const MARKERS: [&str; 6] = [
+        "certificate",
+        "unknown issuer",
+        "invalid peer",
+        "self-signed",
+        "self signed",
+        "rustls",
+    ];
+    if MARKERS.iter().any(|m| text.contains(m)) {
+        return true;
+    }
+    match error.source() {
+        Some(source) => chain_matches(source),
+        None => false,
+    }
+}
+
+/// Builds the shared client process-wide on a background thread so the
+/// first online page does not stall on TLS root-store initialization.
+/// Idempotent and cheap after the first call.
+pub fn warmup_shared_client() {
+    static WARMED: OnceLock<()> = OnceLock::new();
+    if WARMED.set(()).is_err() {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("komikku-tls-warmup".to_string())
+        .spawn(|| {
+            let _ = shared_client(6);
+        })
+        .ok();
 }
 
 impl std::error::Error for FetchError {
@@ -591,6 +663,12 @@ async fn run_fetch_attempt(
         Err(e) => {
             if token.is_cancelled() {
                 return AttemptOutcome::Cancelled;
+            }
+            if e.is_builder() {
+                return AttemptOutcome::Fatal(FetchError::Network(format!("{e}")));
+            }
+            if is_certificate_error(&e) {
+                return AttemptOutcome::Fatal(FetchError::Tls(format!("{e}")));
             }
             let delay = backoff(1, None);
             return AttemptOutcome::Retryable {
@@ -982,6 +1060,19 @@ mod tests {
         assert!(lowered.contains("referer: https://example.com/manga/1"), "request: {request}");
         assert!(lowered.contains("user-agent: komikkutest/1.0"), "request: {request}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tls_classification_and_display() {
+        // Builder errors (malformed URL) are never TLS errors.
+        let client = reqwest::Client::builder().build().unwrap();
+        let err = client.get("ht tp://bad url").build().unwrap_err();
+        assert!(err.is_builder());
+        assert!(!is_certificate_error(&err));
+        // Display prefix the Kotlin fallback keys on.
+        let tls = FetchError::Tls("unknown certificate issuer".to_string());
+        assert!(tls.to_string().starts_with("tls:"));
+        assert!(matches!(tls, FetchError::Tls(_)));
     }
 
     #[test]

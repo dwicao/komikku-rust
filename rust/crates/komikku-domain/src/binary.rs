@@ -8,7 +8,9 @@
 //! panicking — callers treat `None` as "fall back to the JSON/Kotlin path".
 //!
 //! Layouts (all little-endian):
-//! * `string`: `u16` byte-length + UTF-8 bytes (truncated at 65,535 bytes)
+//! * `string`: `u32` byte-length + UTF-8 bytes (see the length guard on
+//!   [Writer::string]; the pre-`rust-v1.14.3.5` `u16` layout truncated at
+//!   65,535 bytes and silently corrupted longer strings)
 //! * `string_list`: `u32` count + strings
 //! * `ids`: `u32` count + `i64` each
 //! * chapter-parse request: `u32` count, per item `string` title,
@@ -49,10 +51,19 @@ impl Writer {
         self.buf.extend_from_slice(&value.to_le_bytes());
     }
 
+    /// Length guard: strings longer than `u32::MAX` bytes cannot be
+    /// represented and fail the encode instead of wrapping. In practice
+    /// the Kotlin mirrors refuse payloads above 16 MiB per string long
+    /// before this bound matters, and Rust callers only encode strings
+    /// that round-tripped through this same reader.
     pub fn string(&mut self, value: &str) {
         let bytes = value.as_bytes();
-        let take = bytes.len().min(u16::MAX as usize);
-        self.u16(take as u16);
+        debug_assert!(
+            bytes.len() <= u32::MAX as usize,
+            "binary codec string exceeds u32 length"
+        );
+        let take = bytes.len().min(u32::MAX as usize);
+        self.u32(take as u32);
         self.buf.extend_from_slice(&bytes[..take]);
     }
 
@@ -130,7 +141,7 @@ impl<'a> Reader<'a> {
     }
 
     pub fn string(&mut self) -> Option<String> {
-        let len = self.u16()? as usize;
+        let len = self.u32()? as usize;
         let slice = self.bytes.get(self.pos..self.pos + len)?;
         self.pos += len;
         Some(String::from_utf8_lossy(slice).into_owned())
@@ -283,6 +294,24 @@ mod tests {
             let _ = decode_diff_request(&full[..len]);
         }
         assert!(decode_chapter_parse_request(&full).is_some());
+    }
+
+    #[test]
+    fn long_strings_round_trip_past_u16_boundary() {
+        // 70,000 bytes: beyond the old u16 length cap (65,535), which used
+        // to silently truncate. The u32 length layout must round-trip it
+        // exactly, and any truncation must still decode to None.
+        let long = "x".repeat(70_000);
+        let mut writer = Writer::new();
+        writer.string(&long);
+        let bytes = writer.into_vec();
+        let mut reader = Reader::new(&bytes);
+        assert_eq!(reader.string(), Some(long.clone()));
+        assert!(reader.is_exhausted());
+        for len in [0usize, 3, 4, 100, bytes.len() - 1] {
+            let mut truncated = Reader::new(&bytes[..len]);
+            assert_eq!(truncated.string(), None, "len {len}");
+        }
     }
 
     #[test]

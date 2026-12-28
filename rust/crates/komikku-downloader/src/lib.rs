@@ -128,13 +128,21 @@ struct FailureEntry {
     e: String,
 }
 
-#[derive(Serialize, Default)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Serialize, Clone, Default)]
 struct Progress {
     total_pages: usize,
     done_pages: usize,
     stopped: bool,
     completed: Vec<ProgressEntry>,
     failed: Vec<FailureEntry>,
+    /// Terminal marker: set once, on the final snapshot only. Older
+    /// Kotlin parsers ignore unknown fields, so this is safe to add.
+    #[serde(default, skip_serializing_if = "is_false")]
+    finished: bool,
 }
 
 /// Knobs shared by every page task of one `nativeDownload` call.
@@ -250,6 +258,90 @@ fn write_progress(path: &str, progress: &Progress) {
     if std::fs::write(&tmp, json).is_ok() {
         let _ = std::fs::rename(&tmp, target);
     }
+}
+
+// --- In-memory progress registry (no disk I/O per tick) ---
+//
+// The bulk engine used to atomically rewrite the progress JSON file on
+// every ~200 ms tick; with 100+ chapter queues that is constant flash
+// writes for data Kotlin reads back milliseconds later. Snapshots now
+// live in this bounded registry keyed by manifest path; Kotlin polls
+// `nativePollProgress` and acks terminal snapshots so entries evict
+// themselves. The progress file is still written once at start and
+// once at completion as a crash/compat fallback.
+
+struct RegisteredProgress {
+    snapshot: Progress,
+    finished: bool,
+}
+
+static PROGRESS_REGISTRY: OnceLock<Mutex<HashMap<String, RegisteredProgress>>> = OnceLock::new();
+const PROGRESS_REGISTRY_CAP: usize = 32;
+
+fn progress_registry() -> &'static Mutex<HashMap<String, RegisteredProgress>> {
+    PROGRESS_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_progress(manifest_path: &str, progress: &Progress) {
+    if manifest_path.is_empty() {
+        return;
+    }
+    let registry = progress_registry();
+    let mut map = lock(registry);
+    if !map.contains_key(manifest_path) && map.len() >= PROGRESS_REGISTRY_CAP {
+        // Evict finished entries first; if everything is still running,
+        // drop one arbitrary entry rather than growing without bound.
+        map.retain(|_, entry| !entry.finished);
+        if map.len() >= PROGRESS_REGISTRY_CAP {
+            if let Some(oldest) = map.keys().next().cloned() {
+                map.remove(&oldest);
+            }
+        }
+    }
+    map.insert(
+        manifest_path.to_string(),
+        RegisteredProgress {
+            snapshot: progress.clone(),
+            finished: false,
+        },
+    );
+}
+
+fn update_progress(manifest_path: &str, progress: &Progress, finished: bool) {
+    if manifest_path.is_empty() {
+        return;
+    }
+    let registry = progress_registry();
+    let mut map = lock(registry);
+    match map.get_mut(manifest_path) {
+        Some(entry) => {
+            entry.snapshot = progress.clone();
+            entry.finished = finished;
+        }
+        None => {
+            map.insert(
+                manifest_path.to_string(),
+                RegisteredProgress {
+                    snapshot: progress.clone(),
+                    finished,
+                },
+            );
+        }
+    }
+}
+
+/// Clones the current snapshot. When `ack` is set and the snapshot is
+/// terminal, the entry is evicted after cloning so the registry cannot
+/// leak finished jobs.
+fn poll_progress(manifest_path: &str, ack: bool) -> Option<Progress> {
+    let registry = progress_registry();
+    let mut map = lock(registry);
+    let entry = map.get(manifest_path)?;
+    let snapshot = entry.snapshot.clone();
+    if ack && entry.finished {
+        map.remove(manifest_path);
+    }
+    Some(snapshot)
 }
 
 fn error_result(message: &str) -> String {
@@ -532,6 +624,14 @@ async fn download_page(
                     gate.on_failure();
                     return stopped();
                 }
+                if komikku_network::is_certificate_error(&e) {
+                    // Self-signed/unknown-issuer hosts will never verify
+                    // against webpki roots; fail this page immediately
+                    // (TLS verification is never relaxed — Kotlin shows
+                    // the failure like any other page error).
+                    gate.on_failure();
+                    return failed(format!("tls: {e}"));
+                }
                 let d = backoff(attempt, None);
                 if e.is_timeout() || e.is_connect() {
                     gate.on_throttled(d);
@@ -585,6 +685,7 @@ async fn run(manifest_path: &str, progress_path: &str) -> String {
     });
 
     let mut progress = Progress::default();
+    register_progress(manifest_path, &progress);
     let mut tasks = JoinSet::new();
     for chapter in &manifest.chapters {
         // One directory listing per chapter: resumed pages are skipped
@@ -645,7 +746,9 @@ async fn run(manifest_path: &str, progress_path: &str) -> String {
             }
         }
         if last_write.elapsed() >= Duration::from_millis(200) {
-            write_progress(progress_path, &progress);
+            // In-memory only: Kotlin polls `nativePollProgress`. The
+            // file is deliberately not rewritten per tick any more.
+            update_progress(manifest_path, &progress, false);
             last_write = Instant::now();
         }
     }
@@ -656,7 +759,9 @@ async fn run(manifest_path: &str, progress_path: &str) -> String {
     if let Some(cache) = &config.etag_cache {
         lock(cache).save(Path::new(&manifest.etag_cache_path));
     }
+    progress.finished = true;
     write_progress(progress_path, &progress);
+    update_progress(manifest_path, &progress, true);
     serde_json::to_string(&progress).unwrap_or_else(|_| "{}".to_string())
 }
 
@@ -679,7 +784,7 @@ pub fn download_manifest(manifest_path: &str, progress_path: &str) -> String {
 // --- JNI boundary (called from eu.kanade.tachiyomi.data.download.RustDownloader) ---
 
 use jni::objects::{JByteArray, JObject, JString, ReleaseMode};
-use jni::sys::{jboolean, jbyte, jbyteArray, jint, jstring};
+use jni::sys::{jboolean, jbyte, jbyteArray, jdoubleArray, jint, jlong, jlongArray, jstring};
 use jni::JNIEnv;
 
 #[no_mangle]
@@ -944,28 +1049,55 @@ fn jni_byte_array_result(env: &mut JNIEnv<'_>, bytes: &[u8]) -> jbyteArray {
     }
 }
 
+fn jni_long_array_result(env: &mut JNIEnv<'_>, values: &[i64]) -> jlongArray {
+    match env.new_long_array(values.len() as jint) {
+        Ok(array) => {
+            if !values.is_empty() {
+                let _ = env.set_long_array_region(&array, 0, values);
+            }
+            array.into_raw()
+        }
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+fn jni_double_array_result(env: &mut JNIEnv<'_>, values: &[f64]) -> jdoubleArray {
+    match env.new_double_array(values.len() as jint) {
+        Ok(array) => {
+            if !values.is_empty() {
+                let _ = env.set_double_array_region(&array, 0, values);
+            }
+            array.into_raw()
+        }
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
 /// Binary chapter-parse twin of `nativeParseChapterNumbers` (declared on
-/// `RustChapterRecognition`). Returns null on any decode failure so Kotlin
-/// falls back to the JSON bridge / Kotlin parser.
+/// `RustChapterRecognition`). Returns the numbers as a primitive
+/// `double[]` directly (no ByteArray wrapper to allocate/decode on the
+/// Kotlin side); null on any decode failure so Kotlin falls back to the
+/// JSON bridge / Kotlin parser.
 #[no_mangle]
 pub extern "system" fn Java_tachiyomi_domain_chapter_service_RustChapterRecognition_nativeParseChapterNumbersBinary(
     mut env: JNIEnv<'_>,
     _this: JObject<'_>,
     request: JByteArray<'_>,
-) -> jbyteArray {
+) -> jdoubleArray {
     let bytes = jni_byte_array_arg(&mut env, &request);
     let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let bytes = bytes?;
         let items = komikku_domain::binary::decode_chapter_parse_request(&bytes)?;
-        let values: Vec<f64> = items
-            .iter()
-            .map(|item| komikku_domain::parse_chapter_number(&item.title, &item.name, item.known))
-            .collect();
-        Some(komikku_domain::binary::encode_chapter_parse_response(&values))
+        Some(
+            items
+                .iter()
+                .map(|item| komikku_domain::parse_chapter_number(&item.title, &item.name, item.known))
+                .collect::<Vec<f64>>(),
+        )
     }))
     .unwrap_or(None);
     match output {
-        Some(bytes) => jni_byte_array_result(&mut env, &bytes),
+        Some(values) => jni_double_array_result(&mut env, &values),
         None => std::ptr::null_mut(),
     }
 }
@@ -1055,14 +1187,15 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nat
     if ok.is_some() { 1 } else { 0 }
 }
 
-/// Library-index search: binary request in, compact ordered id list out.
+/// Library-index search: binary request in, primitive `long[]` of
+/// ordered manga ids out (no intermediate ByteArray encode/decode).
 /// Null when the index was never synced (Kotlin falls back).
 #[no_mangle]
 pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeLibIndexSearch(
     mut env: JNIEnv<'_>,
     _this: JObject<'_>,
     payload: JByteArray<'_>,
-) -> jbyteArray {
+) -> jlongArray {
     let bytes = jni_byte_array_arg(&mut env, &payload);
     let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let bytes = bytes?;
@@ -1071,23 +1204,82 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nat
         if index.is_empty() {
             return None;
         }
-        let ids = index.search(
+        Some(index.search(
             &request.query,
             request.sort_mode,
             request.unread_only,
             request.category_id,
             request.source_id,
-        );
-        Some(komikku_domain::library_index::encode_ids(&ids))
+            request.flags_mask,
+        ))
     }))
     .unwrap_or(None);
     match output {
-        Some(bytes) => jni_byte_array_result(&mut env, &bytes),
+        Some(ids) => jni_long_array_result(&mut env, &ids),
         None => std::ptr::null_mut(),
     }
 }
 
 static FETCH_ETAG_CACHE: OnceLock<Arc<Mutex<komikku_network::ETagCache>>> = OnceLock::new();
+
+/// In-flight online-reader fetch tokens, keyed by the caller-composed
+/// request id (`(generation << 32) | (page + 1)`, 0 = untracked).
+/// Kotlin cancels by id or by whole generation when the reader jumps
+/// chapters/pages, aborting HTTP streams immediately and freeing
+/// per-host gate slots. Tokens are removed when their fetch finishes,
+/// so the map stays bounded by genuinely in-flight requests.
+static FETCH_TOKENS: OnceLock<Mutex<HashMap<jlong, komikku_core::CancellationToken>>> =
+    OnceLock::new();
+
+fn fetch_tokens() -> &'static Mutex<HashMap<jlong, komikku_core::CancellationToken>> {
+    FETCH_TOKENS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn fetch_token(request_id: jlong) -> komikku_core::CancellationToken {
+    if request_id == 0 {
+        return komikku_core::CancellationToken::new();
+    }
+    let tokens = fetch_tokens();
+    let mut map = lock(tokens);
+    map.entry(request_id)
+        .or_insert_with(komikku_core::CancellationToken::new)
+        .clone()
+}
+
+fn remove_fetch_token(request_id: jlong) {
+    if request_id == 0 {
+        return;
+    }
+    let tokens = fetch_tokens();
+    let mut map = lock(tokens);
+    map.remove(&request_id);
+}
+
+fn cancel_fetch(request_id: jlong) {
+    if request_id == 0 {
+        return;
+    }
+    let tokens = fetch_tokens();
+    let mut map = lock(tokens);
+    if let Some(token) = map.remove(&request_id) {
+        token.cancel();
+    }
+}
+
+fn cancel_fetch_generation(generation: jlong) {
+    let tokens = fetch_tokens();
+    let mut map = lock(tokens);
+    let stale: Vec<jlong> = map
+        .keys()
+        .filter(|id| *id >> 32 == generation)
+        .copied()
+        .collect();
+    for id in stale {
+        if let Some(token) = map.remove(&id) {
+            token.cancel();
+        }
+    }
+}
 
 fn fetch_etag_cache(path: &str) -> Option<&'static Arc<Mutex<komikku_network::ETagCache>>> {
     if path.is_empty() {
@@ -1123,6 +1315,7 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nat
     etag_cache_path: JString<'_>,
     per_host_limit: jint,
     rate_per_host_per_sec: jni::sys::jdouble,
+    request_id: jlong,
 ) -> jstring {
     let url = jni_string_arg(&mut env, &url);
     let dest_path = jni_string_arg(&mut env, &dest_path);
@@ -1134,7 +1327,7 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nat
         let cache = fetch_etag_cache(&etag_cache_path);
         let host = komikku_network::host_of(&url);
         let gate = host_gate_for(&host, per_host_limit.max(1) as usize, rate_per_host_per_sec);
-        let token = komikku_core::CancellationToken::new();
+        let token = fetch_token(request_id);
         let runtime = komikku_core::shared_runtime();
         let result = runtime.block_on(komikku_network::fetch_to_file(
             &komikku_network::shared_client(8),
@@ -1146,6 +1339,7 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nat
             &token,
             &komikku_network::FetchOptions::default(),
         ));
+        remove_fetch_token(request_id);
         match result {
             Ok(outcome) => {
                 if let Some(cache) = cache {
@@ -1162,72 +1356,124 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nat
                 })
                 .to_string()
             }
-            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+            Err(e) => {
+                if matches!(e, komikku_network::FetchError::Tls(_)) {
+                    // Typed TLS signal: Kotlin delegates to OkHttp (LAN
+                    // self-signed servers etc.) instead of failing.
+                    serde_json::json!({"ok": false, "tlsError": true, "error": e.to_string()})
+                        .to_string()
+                } else {
+                    serde_json::json!({"ok": false, "error": e.to_string()}).to_string()
+                }
+            }
         }
     }))
     .unwrap_or_else(|_| JNI_PANIC_JSON.to_string());
+    jni_string_result(&mut env, output)
+}
+
+/// Cancels one in-flight online-reader fetch (fast scroll / page jump).
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeCancelFetch(
+    _env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    request_id: jlong,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cancel_fetch(request_id);
+    }));
+}
+
+/// Cancels every in-flight fetch of one reader generation (chapter switch).
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeCancelFetchGeneration(
+    _env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    generation: jlong,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cancel_fetch_generation(generation);
+    }));
+}
+
+/// Warms both shared HTTP clients (incl. TLS root stores) on background
+/// threads so the first online page / bulk download does not stall.
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeWarmupClient(
+    _env: JNIEnv<'_>,
+    _this: JObject<'_>,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        komikku_network::warmup_shared_client();
+        let _ = get_client(&Manifest::default());
+    }));
+}
+
+/// Polls the in-memory bulk-download progress snapshot for one manifest
+/// (same JSON shape as the progress file). Returns `{}` when unknown so
+/// Kotlin falls back to reading the file. `ack` evicts terminal entries.
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativePollProgress(
+    mut env: JNIEnv<'_>,
+    _this: JObject<'_>,
+    manifest_path: JString<'_>,
+    ack: jboolean,
+) -> jstring {
+    let manifest_path = jni_string_arg(&mut env, &manifest_path);
+    let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match poll_progress(&manifest_path, ack != 0) {
+            Some(snapshot) => serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_string()),
+            None => "{}".to_string(),
+        }
+    }))
+    .unwrap_or_else(|_| "{}".to_string());
     jni_string_result(&mut env, output)
 }
 
 // --- Archive fast path (Phase 8) + optimizer/thumbnail (Phase 11) JNI ---
 
-/// Lists a CBZ's entries from the cached central directory (names,
-/// methods, sizes, encryption flag) so the Kotlin reader can route
-/// STORE entries to the slice fast path without reparsing ZIP headers.
+/// Binary batch listing of a CBZ from the cached central directory:
+/// version u8 (=1), count u32, then per entry: name (u32-prefixed
+/// UTF-8), method u16, flags u8 (bit 0 = stored, bit 1 = encrypted),
+/// data_offset i64, compressed_size u32, uncompressed_size u32,
+/// crc32 u32. One JNI call per chapter open replaces per-page JSON
+/// roundtrips; STORE data_offset/length let Kotlin slice-read pages
+/// straight from the file (zero temp-file extraction). Null on error.
 #[no_mangle]
-pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeListCbzEntries(
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeListCbzEntriesBinary(
     mut env: JNIEnv<'_>,
     _this: JObject<'_>,
     path: JString<'_>,
-) -> jstring {
+) -> jbyteArray {
     let path = jni_string_arg(&mut env, &path);
     let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        match komikku_archive::cached_list_cbz(Path::new(&path)) {
-            Ok(entries) => {
-                let infos: Vec<serde_json::Value> = entries
-                    .iter()
-                    .map(|e| {
-                        serde_json::json!({
-                            "name": e.name,
-                            "method": e.method,
-                            "encrypted": e.is_encrypted(),
-                            "stored": e.is_stored(),
-                            "size": e.uncompressed_size,
-                        })
-                    })
-                    .collect();
-                serde_json::json!({"ok": true, "entries": infos}).to_string()
+        let entries = komikku_archive::batch_list_cbz(Path::new(&path)).ok()?;
+        let mut writer = komikku_domain::binary::Writer::new();
+        writer.u8(1);
+        writer.u32(entries.len() as u32);
+        for entry in &entries {
+            writer.string(&entry.name);
+            writer.u16(entry.method);
+            let mut flags = 0u8;
+            if entry.stored {
+                flags |= 1;
             }
-            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
-        }
-    }))
-    .unwrap_or_else(|_| JNI_PANIC_JSON.to_string());
-    jni_string_result(&mut env, output)
-}
-
-/// Returns `(data_offset, byte_length)` for a plain STORE entry, or
-/// `stored: false` when the caller must use streaming extraction.
-#[no_mangle]
-pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nativeStoredEntrySlice(
-    mut env: JNIEnv<'_>,
-    _this: JObject<'_>,
-    path: JString<'_>,
-    entry_name: JString<'_>,
-) -> jstring {
-    let path = jni_string_arg(&mut env, &path);
-    let entry_name = jni_string_arg(&mut env, &entry_name);
-    let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        match komikku_archive::stored_entry_slice(Path::new(&path), &entry_name) {
-            Ok(Some((offset, len))) => {
-                serde_json::json!({"ok": true, "stored": true, "offset": offset, "length": len})
-                    .to_string()
+            if entry.encrypted {
+                flags |= 2;
             }
-            Ok(None) => "{\"ok\":true,\"stored\":false}".to_string(),
-            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+            writer.u8(flags);
+            writer.i64(entry.data_offset as i64);
+            writer.u32(entry.compressed_size);
+            writer.u32(entry.uncompressed_size);
+            writer.u32(entry.crc32);
         }
+        Some(writer.into_vec())
     }))
-    .unwrap_or_else(|_| JNI_PANIC_JSON.to_string());
-    jni_string_result(&mut env, output)
+    .unwrap_or(None);
+    match output {
+        Some(bytes) => jni_byte_array_result(&mut env, &bytes),
+        None => std::ptr::null_mut(),
+    }
 }
 
 /// CRC-verified fast extraction of one STORE entry to `dest_path`.
@@ -1421,5 +1667,68 @@ mod tests {
         assert!(bases.contains("002"));
         assert!(!bases.contains("001"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_registry_poll_ack_and_unknown() {
+        let path = "test-manifest-progress.json";
+        assert!(poll_progress(path, false).is_none());
+        let mut progress = Progress::default();
+        progress.total_pages = 10;
+        register_progress(path, &progress);
+        progress.done_pages = 4;
+        update_progress(path, &progress, false);
+        let snapshot = poll_progress(path, false).expect("registered");
+        assert_eq!(snapshot.done_pages, 4);
+        assert!(!snapshot.finished);
+        // Non-terminal ack must not evict.
+        assert!(poll_progress(path, true).is_some());
+        update_progress(path, &progress, true);
+        let terminal = poll_progress(path, true).expect("terminal snapshot");
+        assert!(terminal.finished);
+        // Terminal ack evicts: the next poll falls back to the file.
+        assert!(poll_progress(path, false).is_none());
+    }
+
+    #[test]
+    fn progress_registry_stays_bounded() {
+        let base = Progress::default();
+        for index in 0..(PROGRESS_REGISTRY_CAP + 8) {
+            let path = format!("test-manifest-cap-{index}.json");
+            register_progress(&path, &base);
+            if index % 2 == 0 {
+                update_progress(&path, &base, true);
+            }
+        }
+        let registry = progress_registry();
+        let map = lock(registry);
+        assert!(map.len() <= PROGRESS_REGISTRY_CAP);
+        for index in 0..(PROGRESS_REGISTRY_CAP + 8) {
+            map.remove(&format!("test-manifest-cap-{index}.json"));
+        }
+    }
+
+    #[test]
+    fn fetch_token_cancel_by_id_and_generation() {
+        let id_a: jlong = (7 << 32) | 1;
+        let id_b: jlong = (7 << 32) | 2;
+        let id_c: jlong = (8 << 32) | 1;
+        let token_a = fetch_token(id_a);
+        let token_b = fetch_token(id_b);
+        let token_c = fetch_token(id_c);
+        assert!(!token_a.is_cancelled());
+        // Same id returns the same live token.
+        assert!(fetch_token(id_a).is_cancelled() == token_a.is_cancelled());
+        cancel_fetch(id_a);
+        assert!(token_a.is_cancelled());
+        assert!(!token_b.is_cancelled());
+        cancel_fetch_generation(7);
+        assert!(token_b.is_cancelled());
+        assert!(!token_c.is_cancelled());
+        // Untracked id 0 always gets a fresh, uncancelled token.
+        assert!(!fetch_token(0).is_cancelled());
+        remove_fetch_token(id_c);
+        // Cleanup: cancelled leftovers from other tests must not leak.
+        cancel_fetch_generation(8);
     }
 }

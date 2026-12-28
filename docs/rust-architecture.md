@@ -11,12 +11,12 @@ from `build_push.yml` for CI and `rust_release.yml` for releases) into
 
 | Crate | Responsibility |
 | --- | --- |
-| `komikku-core` | Shared Tokio runtime (bounded mobile worker pool), `CancellationToken`, structured logging to logcat, typed errors. |
-| `komikku-network` | Per-host adaptive gates (concurrency + token bucket + cooldown), classified retry/backoff honoring `Retry-After`, on-disk ETag/Last-Modified cache with 304 handling, shared `reqwest` client (rustls, HTTP/2), streaming `fetch_to_file` (tmp + atomic rename), O(n+m) chapter URL diff. |
+| `komikku-core` | Shared Tokio runtime (bounded mobile worker pool; background workers drop to Android `THREAD_PRIORITY_BACKGROUND` via `setpriority` on Android, no-op elsewhere), `CancellationToken`, structured logging to logcat, typed errors. |
+| `komikku-network` | Per-host adaptive gates (concurrency + token bucket + cooldown), classified retry/backoff honoring `Retry-After`, on-disk ETag/Last-Modified cache with 304 handling, shared `reqwest` client (rustls, HTTP/2) with background TLS/client warmup, streaming `fetch_to_file` (tmp + atomic rename) with typed TLS classification (`FetchError::Tls` → Kotlin OkHttp fallback, verification never relaxed), O(n+m) chapter URL diff. |
 | `komikku-downloader` | Bulk download engine (page-level scheduling over manifest files) and **all JNI entry points** for the workspace. `catch_unwind` at every FFI boundary; unwind semantics are kept in release profiles (never `panic = "abort"`). |
-| `komikku-archive` | Streaming STORE CBZ writer with data descriptors (descriptor CRC/sizes always match the central directory — unit-tested), central-directory reader, bounded LRU cache of parsed directories keyed by `(path, size, mtime)`, STORE slice reads + CRC-verified fast extraction, entry prefetch warming, CBZ verify, offline optimizer (extract → process → STORE rewrite → CRC verify → atomic rename), `ComicInfo.xml` read/write, tmp sweep. |
-| `komikku-image` | Header-only PNG/JPEG/GIF/WebP dimension + animation probes (≤ 1 MiB read), tall-strip split plans mirroring Kotlin thresholds, uniform-margin crop detection, double-page hint, aspect-preserving thumbnail sizing, and the bounded pixel pipeline (decode off-heap → safe crop → WebP transcode when smaller; animated/oversized/undecodable inputs pass through untouched). |
-| `komikku-domain` | Chapter number parser (faithful port of Kotlin `ChapterRecognition`, test-mirrored), natural sort, title normalization, fuzzy scoring, the compact little-endian binary wire codec (`binary.rs`), and the stateful trigram **library index** returning ordered manga-id lists. |
+| `komikku-archive` | Streaming STORE CBZ writer with data descriptors (descriptor CRC/sizes always match the central directory — unit-tested), `crc32fast` CRCs everywhere (runtime ARM64 CRC32 instructions, no `target-cpu=native`), central-directory reader, bounded LRU cache of parsed directories keyed by `(path, size, mtime)`, binary batch entry listing with STORE payload offsets, `pread`-style slice reads + CRC-verified fast extraction, `posix_fadvise(WILLNEED)` prefetch warming on Unix/Android, CBZ verify, streaming single-pass offline optimizer (read → optional bounded off-heap crop/transcode → write tmp → CRC verify → atomic rename; uncropped JPEGs stream through untouched), `ComicInfo.xml` read/write, tmp sweep. |
+| `komikku-image` | Header-only PNG/JPEG/GIF/WebP dimension + animation probes (≤ 1 MiB read), tall-strip split plans mirroring Kotlin thresholds, uniform-margin crop detection, double-page hint, aspect-preserving thumbnail sizing, and the bounded pixel pipeline (decode off-heap → safe crop → WebP transcode when smaller; **JPEGs that were not actually cropped skip decode/re-encode entirely** because `image` 0.25 has no lossy WebP encoder; animated/oversized/undecodable inputs pass through untouched). |
+| `komikku-domain` | Chapter number parser (faithful port of Kotlin `ChapterRecognition`, test-mirrored), natural sort, title normalization, fuzzy scoring, the compact little-endian binary wire codec (`binary.rs`, u32 string lengths with a 16 MiB Kotlin-side guard), and the stateful trigram **library index** (exclusions, category filter, unread/started/completed/downloaded/bookmarked/favorite bitmask flags) returning ordered manga-id lists. |
 | `komikku-backup` | Streaming gzip decompression + incremental protobuf wire walker used to validate `.tachibk` files, plus id-based merge planning. See "Backup codec evaluation" below. |
 
 ## FFI surface (all in `eu.kanade.tachiyomi.data.download.RustDownloader`
@@ -28,25 +28,33 @@ image `ByteArray` payloads cross JNI; bodies stream to files in Rust.
 
 | Native | Transport | Notes |
 | --- | --- | --- |
-| `nativeDownload` / `nativeRequestStop` | JSON manifest + progress files | Bulk engine; progress file rewritten atomically, throttled. |
+| `nativeDownload` / `nativeRequestStop` | JSON manifest + progress files | Bulk engine; live progress snapshots live in an in-memory registry (see `nativePollProgress`), the file is written at start/completion only. |
+| `nativePollProgress` | JSON | Compact snapshot of a running bulk job by manifest path; `ack=true` evicts terminal entries. `{}` = unknown (Kotlin reads the file). |
+| `nativeCancelFetch` / `nativeCancelFetchGeneration` | — | Abort in-flight online-reader fetches by request id / reader generation (fast scroll, chapter switch). |
+| `nativeWarmupClient` | — | Builds both shared HTTP clients (incl. TLS roots) on a background thread after `.so` load. |
 | `nativeProbeImage` | JSON | Header probe + split plan. |
 | `nativeArchiveDir` | JSON | Streaming CBZ writer (atomic commit). |
 | `nativeVerifyCbz` | JSON | CRC verification report. |
 | `nativeValidateBackup` | JSON | Low-frequency; readability wins over binary. |
 | `nativeDiffChapterUrls` | JSON | Legacy fallback. |
 | `nativeDiffChapterUrlsBinary` | **binary** | `binary.rs` string-list codec; preferred path. |
-| `nativeParseChapterNumbers(Binary)` | JSON / **binary** | Binary preferred; triples `(title, name, known?)` in one call. |
-| `nativeLibIndexSync/Upsert/Delete/Search` | **binary** | Snapshot + incremental deltas; search returns ordered `i64` ids. |
-| `nativeFetchToFile` | JSON headers, file body | Online-reader fast path: Rust streams to `dest.tmp` → rename; honors shared ETag cache + per-host gates. Rust TLS **verification stays enabled** (rustls webpki roots). |
-| `nativeListCbzEntries` / `nativeStoredEntrySlice` / `nativeExtractStoredEntry` / `nativePrefetchCbz` | JSON | Archive reader fast path (Phase 8). |
+| `nativeParseChapterNumbers(Binary)` | JSON / **binary in, `double[]` out** | Binary preferred; triples `(title, name, known?)` in one call; numbers return as a primitive array (no codec roundtrip). |
+| `nativeLibIndexSync/Upsert/Delete/Search` | **binary in, `long[]` out (search)** | Snapshot + incremental deltas; search returns ordered manga ids directly as a primitive array. |
+| `nativeFetchToFile` | JSON headers, file body | Online-reader fast path: Rust streams to `dest.tmp` → rename; honors shared ETag cache + per-host gates and a per-request cancel token (`requestId`). Rust TLS **verification stays enabled** (rustls webpki roots); certificate failures return typed `tlsError: true` so Kotlin delegates to OkHttp (e.g. self-signed LAN servers). |
+| `nativeListCbzEntriesBinary` | **binary** | One batch call per chapter open: names/methods/encryption + STORE payload `(offset, length, crc32)` for zero-copy slice reads. |
+| `nativeExtractStoredEntry` / `nativePrefetchCbz` | JSON | CRC-verified STORE extraction fallback (DEFLATE stays on the regular reader); prefetch warms via `posix_fadvise` where available. |
 | `nativeOptimizeCbz` | JSON | Offline CBZ optimizer (opt-in pref). |
 | `nativeMakeThumbnail` | JSON | Cover thumbnails (640px box, JPEG q85). |
 
 ### Binary wire codec (`komikku-domain::binary`)
 
-Little-endian, length-prefixed UTF-8 strings (`u16` byte length), `u32`
+Little-endian, length-prefixed UTF-8 strings (**`u32` byte length** —
+bumped from `u16` so long titles/descriptions can never wrap; both
+encoders refuse strings over 16 MiB instead of truncating), `u32`
 counts, `i64`/`f64` payloads. Decoders are bounds-checked: any truncation
 yields "no result" and Kotlin falls back — never a panic across FFI.
+The codec is in-memory only (no on-disk format depends on it), so the
+length bump needs no migration.
 Mirrored by `RustDownloader.BinaryWriter/BinaryReader` (app) and the
 private codec in `RustChapterRecognition` (domain module cannot depend
 on the app module).
@@ -58,22 +66,32 @@ degrades to the pre-Rust behavior on missing `.so`, host unit tests, or
 native failure:
 
 - **Downloads**: Rust engine ⇄ Kotlin downloader (pref `rustDownloadEngine`).
-- **Archive reading**: Rust STORE slice extraction only for file-backed,
-  unencrypted archives. SAF `content://` URIs, encrypted CBZs, and DEFLATE
-  entries keep the mmap + libarchive `ArchiveReader` path.
+- **Archive reading**: Rust STORE slice reads (bounded positional
+  `RandomAccessFile` streams over batch-listed offsets — no temp-file
+  extraction) only for file-backed, unencrypted archives; DEFLATE
+  entries fall back to CRC-verified Rust extraction. SAF `content://`
+  URIs and encrypted CBZs keep the mmap + libarchive `ArchiveReader`
+  path. Slice bounds are validated against the live file size; a
+  truncated archive errors the page instead of showing corrupt bytes.
 - **Online reader**: Rust fetch is opt-in (pref `rustOnlineReaderFetch`,
   default **off**) and excludes EH-based sources and active data-saver
   URL rewrites. The opt-in Coil `RustPageFetcher` declines every request
   that did not set the `rustPageFetch` extra, so extension interceptors
   that mutate image bytes (descramblers, custom auth) keep the OkHttp
-  fetcher. Per-page headers are `source.headers` plus CookieManager
-  cookies — WebView/Cloudflare solving stays in Kotlin and hands its
-  cookies over through those headers. Extensions overriding
-  `imageRequest()` with custom per-page headers are **not** honored by
-  the Rust path; keep the pref off for such sources.
-- **Library search**: Rust index only for plain-text queries with no
-  exclusions, namespaces, `id:`/`src:` operators, tracker filters,
-  numeric source-id queries, or metadata (SY) sources. Everything else
+  fetcher. Headers forwarded to Rust are the **final per-page headers
+  of the source's `imageRequest()`** (via `HttpSource.imageRequestHeaders`,
+  GET requests only — anything else keeps OkHttp) plus CookieManager
+  cookies when the request carries none; WebView/Cloudflare solving
+  stays in Kotlin and hands its cookies over through those headers.
+  Sources whose OkHttp interceptors rewrite image bytes must still
+  keep this pref off (Rust cannot run their interceptors); TLS
+  certificate failures typed as `tlsError` delegate straight back to
+  OkHttp for that page.
+- **Library search**: Rust index for plain-text queries including
+  simple `-word` exclusions (validated in `RustLibraryIndex`); no
+  namespaces, `id:`/`src:` operators, tracker filters, numeric
+  source-id queries, or metadata (SY) sources. The codec also carries
+  category + flag-bitmask filters for future callers. Everything else
   runs the Kotlin search engine verbatim.
 - **Covers**: Rust thumbnails serve grid-sized (≤ 1024px) requests;
   detail requests decode the full cover as before. AVIF/JXL/animated
@@ -106,10 +124,16 @@ Workspace `rust/Cargo.toml`: `opt-level = 3`, `codegen-units = 1`,
 `strip = true`, **thin LTO** on push CI, **full (`fat`) LTO** in
 `rust_release.yml` via `CARGO_PROFILE_RELEASE_LTO`. Unwind semantics are
 intentionally kept (no `panic = "abort"`) so `catch_unwind` protects the
-JVM. Per-crate profile overrides are not supported by Cargo for workspace
-members, so tuning stays workspace-global; `.so`/APK byte sizes are
-printed by both workflows (baseline `rust-v1.14.3.3` arm64 APK:
-38,360,483 bytes).
+JVM. Per-package overrides live in the **root** workspace manifest as
+`[profile.release.package.<name>]` (the only place Cargo honors them):
+hot crates (`komikku-image`, `komikku-archive`, `komikku-domain`,
+`crc32fast`) stay at `opt-level = 3`; cold glue (`komikku-backup`,
+`komikku-downloader`, `serde_json`) uses `opt-level = "s"` to trim the
+`.so`. `.so`/APK byte sizes are printed by both workflows (baseline
+`rust-v1.14.3.4`: arm64 APK 39,593,379 bytes, `.so` 6,534,864 bytes).
+SQLite was re-audited: `chapters`/`mangas`/`history` already carry the
+needed indexes (incl. migration 50's `(manga_id, source_order)`), so no
+new migration was added.
 
 R8 runs in full mode (`android.enableR8.fullMode=true`) with
 `-dontobfuscate`; JNI bridge classes carry explicit `-keepclassmembers`
@@ -118,7 +142,7 @@ rules (extensions' dynamic classloading keeps are unchanged).
 ## Manual on-device verification (CI cannot do this)
 
 ```bash
-adb logcat -s Komikku:R '*:S'   # look for "rust: libkomikku_downloader loaded" + "rust hits:"
+adb logcat -s Komikku:I '*:S'   # (`R` is not a valid logcat priority; use Komikku:D for verbose/debug diagnostics)   # look for "rust: libkomikku_downloader loaded" + "rust hits:"
 ```
 
 Checklist:
@@ -131,9 +155,16 @@ Checklist:
 4. Downloaded CBZ opens in the reader; DEFLATE-packed CBZ from another
    tool still opens; encrypted CBZ still prompts/fails as before.
 5. Online reader scroll with the experimental fetch pref on: page turns
-   prefetch, chapter jumps cancel cleanly.
-6. Library search: plain text (Rust index), `id:`/`src:`, exclusions
-   (`-word`), namespaces, numeric queries (Kotlin engine).
+   prefetch, fast scrolls/chapter jumps abort in-flight fetches
+   immediately (watch logcat counters; no hung pages).
+6. Library search: plain text and `-word` exclusions (Rust index),
+   `id:`/`src:`, namespaces, numeric queries (Kotlin engine).
+11. Offline CBZ reader: STORE chapters open via slice reads (no
+    `reader_*` tmp extraction), DEFLATE chapters still open, page
+    turns stay instant; progress notifications during bulk downloads
+    update smoothly without progress-file churn.
+12. Optimizer on a JPEG-heavy chapter: JPEG entries pass through
+    byte-identical (no re-encode), PNG entries may shrink to WebP.
 7. Dynamic `.apk` extensions install/load and browse normally.
 8. Download with the CBZ optimizer pref on: archive shrinks or is
    unchanged, never corrupted; cancel mid-download leaves no `.tmp`.

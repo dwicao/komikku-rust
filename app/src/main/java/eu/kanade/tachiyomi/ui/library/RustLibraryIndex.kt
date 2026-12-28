@@ -9,10 +9,15 @@ import eu.kanade.tachiyomi.data.download.RustDownloader
  * manga-id sets instead of re-filtering full objects on the JVM heap.
  *
  * Kotlin keeps the database and every query semantic (field operators,
- * namespace components, exclusions, tracker filters, metadata sources).
- * This bridge is only consulted for plain-text queries (see the guarded
- * call site in `LibraryScreenModel.filterLibrary`); any failure returns
- * null and the existing Kotlin search engine runs untouched.
+ * namespace components, tracker filters, metadata sources). This bridge
+ * is only consulted for plain-text queries incl. simple `-word`
+ * exclusions (see the guarded call site in
+ * `LibraryScreenModel.filterLibrary`); any failure returns null and
+ * the existing Kotlin search engine runs untouched. The wire codec
+ * also carries category/flag filters (unread/started/completed/
+ * downloaded/bookmarked/favorite) for callers that can express them;
+ * the current call site passes defaults and lets Kotlin apply its
+ * display filters itself exactly as before.
  *
  * The snapshot is binary-encoded once per library change (fingerprint
  * check), never per keystroke or per item across JNI.
@@ -32,6 +37,7 @@ object RustLibraryIndex {
      */
     fun search(items: List<LibraryItem>, query: String): Set<Long>? {
         if (!RustDownloader.isAvailable || items.isEmpty()) return null
+        if (!exclusionsSupported(query)) return null
         return try {
             val fingerprint = computeFingerprint(items)
             if (!synced || fingerprint != lastFingerprint) {
@@ -46,6 +52,7 @@ object RustLibraryIndex {
                 .u8(0) // unreadOnly off (Kotlin applies display filters itself)
                 .i64(-1) // no category restriction
                 .i64(-1) // no source restriction
+                .u32(0) // flags mask off (codec-ready; see class doc)
                 .toByteArray()
             RustDownloader.libIndexSearch(request)?.toSet()
         } catch (e: Throwable) {
@@ -63,6 +70,8 @@ object RustLibraryIndex {
             entry = entry * 31 + manga.latestUpload
             entry = entry * 31 + manga.manga.title.hashCode()
             entry = entry * 31 + manga.categories.hashCode()
+            entry = entry * 31 + item.downloadCount
+            entry = entry * 31 + manga.bookmarkCount
             hash = hash * 31 + entry
         }
         return hash
@@ -93,8 +102,25 @@ object RustLibraryIndex {
             writer.string(item.source?.name.orEmpty())
             writer.stringList(emptyList()) // aliases come from metadata sources (Kotlin-guarded out)
             writer.stringList(manga.genre.orEmpty())
+            writer.i64(item.downloadCount)
+            writer.i64(libraryManga.bookmarkCount)
         }
         return writer.toByteArray()
+    }
+
+    /**
+     * True when every `-word` exclusion token is a simple term the Rust
+     * index tokenizes the same way (single leading dash, at least one
+     * letter/digit). Anything fancier keeps the Kotlin engine.
+     */
+    private fun exclusionsSupported(query: String): Boolean {
+        for (token in query.split(' ', '\t', '\n', '\r')) {
+            if (token.length > 1 && token[0] == '-') {
+                val term = token.substring(1)
+                if (term[0] == '-' || term.none { it.isLetterOrDigit() }) return false
+            }
+        }
+        return true
     }
 }
 // KMK <--

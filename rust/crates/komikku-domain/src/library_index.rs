@@ -37,7 +37,27 @@ pub struct LibraryEntry {
     pub source_name: String,
     pub aliases: Vec<String>,
     pub genres: Vec<String>,
+    /// Chapters present on disk (`LibraryItem.downloadCount` in Kotlin).
+    pub downloaded_count: i64,
+    /// Bookmarked chapters (`LibraryManga.bookmarkCount` in Kotlin).
+    pub bookmark_count: i64,
 }
+
+/// Search flag bits ([LibSearchRequest::flags_mask] / [LibraryIndex::search]).
+/// A set bit requires the corresponding entry property; Kotlin keeps the
+/// authoritative engine for any filter combination not represented here.
+pub const FLAG_UNREAD: u32 = 1 << 0;
+pub const FLAG_STARTED: u32 = 1 << 1;
+pub const FLAG_COMPLETED: u32 = 1 << 2;
+pub const FLAG_DOWNLOADED: u32 = 1 << 3;
+pub const FLAG_BOOKMARKED: u32 = 1 << 4;
+pub const FLAG_FAVORITE: u32 = 1 << 5;
+
+/// `SManga.COMPLETED` in the source-api model.
+pub const STATUS_COMPLETED: i64 = 2;
+
+/// Category filter value meaning "no category assigned".
+pub const CATEGORY_UNCATEGORIZED: i64 = -2;
 
 #[derive(Clone, Debug)]
 struct IndexedEntry {
@@ -116,11 +136,16 @@ impl LibraryIndex {
     }
 
     /// Searches with AND semantics over whitespace-separated query words
-    /// (mirroring Kotlin's component matching): every word must hit the
-    /// title, the joined search text, or fuzzily match it. Returns manga
-    /// ids ordered by `sort_mode` (0 relevance, 1 title, 2 last read desc,
-    /// 3 last update desc, 4 unread desc). `category_id`/`source_id` < 0
-    /// disable those filters.
+    /// (mirroring Kotlin's component matching): every included word must
+    /// hit the title, the joined search text, or fuzzily match it. Words
+    /// prefixed with `-` in the raw query are exclusions (Kotlin SY
+    /// `-word` components): an entry matching an excluded term as a plain
+    /// substring of its search text is dropped; exclusions never fuzz.
+    /// Returns manga ids ordered by `sort_mode` (0 relevance, 1 title,
+    /// 2 last read desc, 3 last update desc, 4 unread desc).
+    /// `category_id`/`source_id` < 0 disable those filters, except
+    /// [CATEGORY_UNCATEGORIZED] which requires an empty category list.
+    /// `flags_mask` bits ([FLAG_UNREAD] et al.) require entry properties.
     pub fn search(
         &self,
         query: &str,
@@ -128,13 +153,31 @@ impl LibraryIndex {
         unread_only: bool,
         category_id: i64,
         source_id: i64,
+        flags_mask: u32,
     ) -> Vec<i64> {
-        let query_norm = normalize_title(query);
-        let words: Vec<String> = query_norm
-            .split(' ')
-            .filter(|word| !word.is_empty())
-            .map(str::to_string)
-            .collect();
+        // Exclusion markers must be read from the raw query: normalize_title
+        // drops '-' as punctuation.
+        let mut words: Vec<String> = Vec::new();
+        let mut excluded_words: Vec<String> = Vec::new();
+        for token in query.split_whitespace() {
+            if let Some(body) = token.strip_prefix('-') {
+                if !body.is_empty() {
+                    excluded_words.extend(
+                        normalize_title(body)
+                            .split(' ')
+                            .filter(|word| !word.is_empty())
+                            .map(str::to_string),
+                    );
+                    continue;
+                }
+            }
+            words.extend(
+                normalize_title(token)
+                    .split(' ')
+                    .filter(|word| !word.is_empty())
+                    .map(str::to_string),
+            );
+        }
 
         let candidates: Vec<i64> = if words.is_empty() {
             self.entries.keys().copied().collect()
@@ -154,10 +197,23 @@ impl LibraryIndex {
             if unread_only && entry.unread_count <= 0 {
                 continue;
             }
-            if category_id >= 0 && !entry.category_ids.contains(&category_id) {
+            if !flags_match(entry, flags_mask) {
+                continue;
+            }
+            if category_id == CATEGORY_UNCATEGORIZED {
+                if !entry.category_ids.is_empty() {
+                    continue;
+                }
+            } else if category_id >= 0 && !entry.category_ids.contains(&category_id) {
                 continue;
             }
             if source_id >= 0 && entry.source_id != source_id {
+                continue;
+            }
+            if excluded_words
+                .iter()
+                .any(|word| indexed.search_text.contains(word.as_str()))
+            {
                 continue;
             }
             let mut score: i64 = 0;
@@ -276,6 +332,29 @@ pub struct LibSearchRequest {
     pub unread_only: bool,
     pub category_id: i64,
     pub source_id: i64,
+    pub flags_mask: u32,
+}
+
+fn flags_match(entry: &LibraryEntry, mask: u32) -> bool {
+    if mask & FLAG_UNREAD != 0 && entry.unread_count <= 0 {
+        return false;
+    }
+    if mask & FLAG_STARTED != 0 && entry.read_count <= 0 {
+        return false;
+    }
+    if mask & FLAG_COMPLETED != 0 && entry.status != STATUS_COMPLETED {
+        return false;
+    }
+    if mask & FLAG_DOWNLOADED != 0 && entry.downloaded_count <= 0 {
+        return false;
+    }
+    if mask & FLAG_BOOKMARKED != 0 && entry.bookmark_count <= 0 {
+        return false;
+    }
+    if mask & FLAG_FAVORITE != 0 && !entry.favorite {
+        return false;
+    }
+    true
 }
 
 pub fn encode_entries(entries: &[LibraryEntry]) -> Vec<u8> {
@@ -301,6 +380,8 @@ pub fn encode_entries(entries: &[LibraryEntry]) -> Vec<u8> {
         writer.string(&entry.source_name);
         writer.string_list(&entry.aliases);
         writer.string_list(&entry.genres);
+        writer.i64(entry.downloaded_count);
+        writer.i64(entry.bookmark_count);
     }
     writer.into_vec()
 }
@@ -340,6 +421,8 @@ pub fn decode_entries(bytes: &[u8]) -> Option<Vec<LibraryEntry>> {
             source_name: reader.string()?,
             aliases: reader.string_list()?,
             genres: reader.string_list()?,
+            downloaded_count: reader.i64()?,
+            bookmark_count: reader.i64()?,
         });
     }
     if reader.is_exhausted() {
@@ -356,6 +439,7 @@ pub fn encode_search_request(request: &LibSearchRequest) -> Vec<u8> {
     writer.u8(if request.unread_only { 1 } else { 0 });
     writer.i64(request.category_id);
     writer.i64(request.source_id);
+    writer.u32(request.flags_mask);
     writer.into_vec()
 }
 
@@ -367,6 +451,7 @@ pub fn decode_search_request(bytes: &[u8]) -> Option<LibSearchRequest> {
         unread_only: reader.u8()? != 0,
         category_id: reader.i64()?,
         source_id: reader.i64()?,
+        flags_mask: reader.u32()?,
     };
     if reader.is_exhausted() {
         Some(request)
@@ -414,6 +499,8 @@ mod tests {
             source_name: "TestSource".to_string(),
             aliases: vec!["Na Honjaman Lebel-eob".to_string()],
             genres: vec!["Action".to_string(), "Fantasy".to_string()],
+            downloaded_count: id % 3,
+            bookmark_count: id % 7,
         }
     }
 
@@ -438,32 +525,32 @@ mod tests {
 
         // Plain substring over title (42 and 142 both contain "42";
         // exact-position 42 ranks first).
-        let hits = index.search("leveling 42", 0, false, -1, -1);
+        let hits = index.search("leveling 42", 0, false, -1, -1, 0);
         assert_eq!(hits, vec![42, 142]);
 
         // Fuzzy typo tolerance through the trigram candidate path.
-        let fuzzy = index.search("levling", 0, false, -1, -1);
+        let fuzzy = index.search("levling", 0, false, -1, -1, 0);
         assert!(!fuzzy.is_empty(), "fuzzy search should find leveling titles");
 
         // Alias search.
-        let alias_hits = index.search("honjaman", 0, false, -1, -1);
+        let alias_hits = index.search("honjaman", 0, false, -1, -1, 0);
         assert_eq!(alias_hits.len(), 200);
 
         // Author/genre text is searchable.
-        assert_eq!(index.search("chugong", 0, false, -1, -1).len(), 200);
-        assert_eq!(index.search("fantasy", 0, false, -1, -1).len(), 200);
+        assert_eq!(index.search("chugong", 0, false, -1, -1, 0).len(), 200);
+        assert_eq!(index.search("fantasy", 0, false, -1, -1, 0).len(), 200);
 
         // Category filter: ids divisible by 4 -> category 0.
-        let categorized = index.search("", 0, false, 0, -1);
+        let categorized = index.search("", 0, false, 0, -1, 0);
         assert_eq!(categorized.len(), 50);
         assert!(categorized.iter().all(|id| id % 4 == 0));
 
         // Source filter.
-        let sourced = index.search("", 0, false, -1, 101);
+        let sourced = index.search("", 0, false, -1, 101, 0);
         assert!(sourced.iter().all(|id| id % 3 == 1));
 
         // Unread-only filter excludes zero-unread entries (id % 17 == 0).
-        let unread = index.search("", 0, true, -1, -1);
+        let unread = index.search("", 0, true, -1, -1, 0);
         assert!(unread.iter().all(|id| id % 17 != 0));
     }
 
@@ -472,15 +559,15 @@ mod tests {
         let mut index = LibraryIndex::new();
         index.replace_all((1..=50).map(sample_entry).collect());
 
-        let by_title = index.search("", 1, false, -1, -1);
+        let by_title = index.search("", 1, false, -1, -1, 0);
         assert_eq!(by_title.first(), Some(&1));
         assert_eq!(by_title.last(), Some(&50));
 
-        let by_unread = index.search("", 4, false, -1, -1);
+        let by_unread = index.search("", 4, false, -1, -1, 0);
         // unread = id % 17, so ids 16, 33, 50 tie at 16; title breaks ties.
         assert_eq!(by_unread.first(), Some(&16));
 
-        let by_recent = index.search("", 3, false, -1, -1);
+        let by_recent = index.search("", 3, false, -1, -1, 0);
         assert_eq!(by_recent.first(), Some(&50));
     }
 
@@ -494,11 +581,11 @@ mod tests {
         renamed.aliases = Vec::new();
         index.upsert(vec![renamed]);
 
-        assert!(index.search("leveling", 0, false, -1, -1).is_empty());
-        assert_eq!(index.search("omniscient", 0, false, -1, -1), vec![1]);
+        assert!(index.search("leveling", 0, false, -1, -1, 0).is_empty());
+        assert_eq!(index.search("omniscient", 0, false, -1, -1, 0), vec![1]);
 
         index.delete(&[1]);
-        assert!(index.search("omniscient", 0, false, -1, -1).is_empty());
+        assert!(index.search("omniscient", 0, false, -1, -1, 0).is_empty());
         assert_eq!(index.len(), 0);
     }
 
@@ -508,13 +595,55 @@ mod tests {
         index.replace_all((1..=5_000).map(sample_entry).collect());
 
         let started = Instant::now();
-        let hits = index.search("leveling 4242", 0, false, -1, -1);
+        let hits = index.search("leveling 4242", 0, false, -1, -1, 0);
         let elapsed = started.elapsed();
         assert_eq!(hits, vec![4242]);
         // Generous bound: CI hosts vary wildly; this guards against
         // accidental full-text rescans blowing up, not micro-optimizing.
         assert!(elapsed.as_secs() < 5, "search took {elapsed:?}");
         eprintln!("library index: 5000-entry search in {elapsed:?} -> {hits:?}");
+    }
+
+    #[test]
+    fn exclusion_flags_and_category_filters() {
+        let mut index = LibraryIndex::new();
+        let mut completed = sample_entry(1);
+        completed.status = STATUS_COMPLETED;
+        completed.category_ids = Vec::new();
+        let mut ongoing = sample_entry(2);
+        ongoing.title = "Solo Leveling Extra".to_string();
+        let mut uncategorized_ongoing = sample_entry(3);
+        uncategorized_ongoing.category_ids = Vec::new();
+        index.replace_all(vec![completed, ongoing, uncategorized_ongoing]);
+
+        // Exclusion: -extra drops only the entry whose text contains it.
+        let hits = index.search("leveling -extra", 0, false, -1, -1, 0);
+        assert!(hits.contains(&1) && hits.contains(&3) && !hits.contains(&2), "{hits:?}");
+        // Pure exclusion query matches everything else.
+        let hits = index.search("-extra", 0, false, -1, -1, 0);
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        // Fuzzy typo in the included term still works beside an exclusion.
+        assert!(!index.search("levling -extra", 0, false, -1, -1, 0).is_empty());
+
+        // Flags: completed only id 1; started = read_count > 0 (all three:
+        // sample read_count = id % 50); downloaded = id % 3 > 0 (ids 1, 2);
+        // bookmarked = id % 7 > 0 (all three); favorite = id % 5 == 0 (none).
+        assert_eq!(index.search("", 0, false, -1, -1, FLAG_COMPLETED), vec![1]);
+        let downloaded = index.search("", 0, false, -1, -1, FLAG_DOWNLOADED);
+        assert!(downloaded.contains(&1) && downloaded.contains(&2) && !downloaded.contains(&3));
+        assert!(index.search("", 0, false, -1, -1, FLAG_FAVORITE).is_empty());
+        assert_eq!(index.search("", 0, false, -1, -1, FLAG_STARTED).len(), 3);
+        assert_eq!(index.search("", 0, false, -1, -1, FLAG_BOOKMARKED).len(), 3);
+        // Combined mask: completed AND downloaded -> only id 1.
+        assert_eq!(
+            index.search("", 0, false, -1, -1, FLAG_COMPLETED | FLAG_DOWNLOADED),
+            vec![1]
+        );
+
+        // Category: -2 means uncategorized (ids 1 and 3 here).
+        let uncategorized = index.search("", 0, false, CATEGORY_UNCATEGORIZED, -1, 0);
+        assert_eq!(uncategorized.len(), 2, "{uncategorized:?}");
+        assert!(uncategorized.contains(&1) && uncategorized.contains(&3));
     }
 
     #[test]
@@ -525,6 +654,7 @@ mod tests {
             unread_only: true,
             category_id: 7,
             source_id: -1,
+            flags_mask: FLAG_UNREAD | FLAG_DOWNLOADED,
         };
         assert_eq!(
             decode_search_request(&encode_search_request(&request)),

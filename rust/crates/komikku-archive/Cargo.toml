@@ -9,6 +9,10 @@ license = "Apache-2.0"
 komikku-core = { path = "../komikku-core" }
 komikku-image = { path = "../komikku-image" }
 flate2 = "1"
+crc32fast = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

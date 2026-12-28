@@ -31,6 +31,16 @@ object RustDownloader {
             System.loadLibrary("komikku_downloader")
             // KMK -->
             logcat { "rust: libkomikku_downloader loaded" }
+            // Warm the shared HTTP clients (incl. TLS root stores) on a
+            // background thread so the first online page cannot stall on
+            // that one-time initialization. Best effort only.
+            try {
+                Thread {
+                    runCatching { nativeWarmupClient() }
+                }.apply { isDaemon = true }.start()
+            } catch (e: Throwable) {
+                logcat(LogPriority.ERROR, e)
+            }
             // KMK <--
             true
         } catch (e: Throwable) {
@@ -49,6 +59,13 @@ object RustDownloader {
      * so on-device verification can confirm the Rust paths actually run.
      */
     private val hitCounters = ConcurrentHashMap<String, AtomicLong>()
+
+    /**
+     * Sanity cap for one binary-codec string (mirrors the Rust guard):
+     * longer values refuse to encode so callers fall back with their
+     * data intact instead of silently truncating.
+     */
+    private const val MAX_BINARY_STRING_BYTES = 16 * 1024 * 1024
 
     private fun hit(feature: String) {
         hitCounters.getOrPut(feature) { AtomicLong() }.incrementAndGet()
@@ -179,6 +196,12 @@ object RustDownloader {
         val encrypted: Boolean,
         val stored: Boolean,
         val size: Long,
+        // Binary batch additions: absolute STORE payload offset in the
+        // archive file (0 unless stored), compressed byte count, and
+        // the entry CRC32 from the central directory.
+        val dataOffset: Long = 0,
+        val compressedSize: Long = 0,
+        val crc32: Long = 0,
     )
 
     private fun diffChapterUrlsBinary(
@@ -215,6 +238,10 @@ object RustDownloader {
         etagCachePath: String = "",
         perHostLimit: Int = 2,
         ratePerHostPerSec: Double = 0.0,
+        // (generation << 32) | (page + 1) from the reader; 0 = untracked.
+        // Kotlin cancels in-flight fetches by id/generation on scrolls
+        // and chapter switches via [cancelFetch]/[cancelFetchGeneration].
+        requestId: Long = 0,
     ): JSONObject? {
         if (!isAvailable) return null
         return try {
@@ -225,9 +252,19 @@ object RustDownloader {
                 etagCachePath,
                 perHostLimit,
                 ratePerHostPerSec,
+                requestId,
             ) ?: return null
             val result = JSONObject(raw)
-            if (!result.optBoolean("ok", false)) return null
+            if (!result.optBoolean("ok", false)) {
+                if (result.optBoolean("tlsError", false)) {
+                    // Certificate verification failure (e.g. self-signed
+                    // LAN server): caller delegates to OkHttp, whose
+                    // trust policy may accept the host. Rust never
+                    // relaxes TLS verification itself.
+                    hit("readerFetchTlsFallback")
+                }
+                return null
+            }
             hit("readerFetch")
             result
         } catch (e: Throwable) {
@@ -236,41 +273,75 @@ object RustDownloader {
         }
     }
 
-    /** Entry list for a file-backed CBZ from the Rust CD cache, or null. */
-    fun listCbzEntries(path: String): List<CbzEntry>? {
+    /** Cancels one in-flight reader fetch so its HTTP stream aborts now. */
+    fun cancelFetch(requestId: Long) {
+        if (!isAvailable || requestId == 0L) return
+        runCatching { nativeCancelFetch(requestId) }
+    }
+
+    /** Cancels every in-flight fetch of one reader generation. */
+    fun cancelFetchGeneration(generation: Long) {
+        if (!isAvailable) return
+        runCatching { nativeCancelFetchGeneration(generation) }
+    }
+
+    /**
+     * Polls the in-memory bulk-download progress snapshot for
+     * [manifestPath] (same JSON shape as the progress file). Returns
+     * null when Rust has no snapshot, so callers read the file instead.
+     * [ack] evicts the entry once its terminal snapshot was consumed.
+     */
+    fun pollProgress(manifestPath: String, ack: Boolean = false): String? {
         if (!isAvailable) return null
         return try {
-            val raw = nativeListCbzEntries(path) ?: return null
-            val result = JSONObject(raw)
-            if (!result.optBoolean("ok", false)) return null
-            val array = result.optJSONArray("entries") ?: return null
-            hit("archiveList")
-            (0 until array.length()).mapNotNull { i ->
-                val entry = array.optJSONObject(i) ?: return@mapNotNull null
-                CbzEntry(
-                    name = entry.optString("name"),
-                    method = entry.optInt("method"),
-                    encrypted = entry.optBoolean("encrypted"),
-                    stored = entry.optBoolean("stored"),
-                    size = entry.optLong("size"),
-                )
-            }
+            val raw = nativePollProgress(manifestPath, ack) ?: return null
+            if (raw == "{}") null else raw
         } catch (e: Throwable) {
-            logcat(LogPriority.ERROR, e)
             null
         }
     }
 
-    /** `(offset, length)` of a STORE entry payload in its archive file. */
-    fun storedEntrySlice(path: String, entryName: String): Pair<Long, Long>? {
+    /**
+     * Binary batch entry listing for a file-backed CBZ (one JNI call
+     * per chapter open): names, methods, encryption, STORE payload
+     * offsets/lengths and CRC32s from the Rust CD cache. Null keeps
+     * the regular archive reader authoritative for every entry.
+     */
+    fun listCbzEntriesBinary(path: String): List<CbzEntry>? {
         if (!isAvailable) return null
         return try {
-            val raw = nativeStoredEntrySlice(path, entryName) ?: return null
-            val result = JSONObject(raw)
-            if (!result.optBoolean("ok", false) || !result.optBoolean("stored", false)) return null
-            hit("archiveSlice")
-            result.optLong("offset") to result.optLong("length")
+            val raw = nativeListCbzEntriesBinary(path) ?: return null
+            val reader = BinaryReader(raw)
+            val version = reader.u8() ?: return null
+            if (version != 1) return null
+            val count = reader.u32() ?: return null
+            if (count < 0) return null
+            hit("archiveListBinary")
+            val out = ArrayList<CbzEntry>(minOf(count, 100_000))
+            repeat(count) {
+                val name = reader.string() ?: return null
+                val method = reader.u16() ?: return null
+                val flags = reader.u8() ?: return null
+                val offset = reader.i64() ?: return null
+                val compressed = reader.u32() ?: return null
+                val uncompressed = reader.u32() ?: return null
+                val crc = reader.u32() ?: return null
+                out.add(
+                    CbzEntry(
+                        name = name,
+                        method = method,
+                        encrypted = flags and 2 != 0,
+                        stored = flags and 1 != 0,
+                        size = uncompressed.toLong(),
+                        dataOffset = offset,
+                        compressedSize = compressed.toLong(),
+                        crc32 = crc.toLong() and 0xFFFF_FFFFL,
+                    ),
+                )
+            }
+            out
         } catch (e: Throwable) {
+            logcat(LogPriority.ERROR, e)
             null
         }
     }
@@ -387,10 +458,14 @@ object RustDownloader {
 
         fun string(value: String) = apply {
             val bytes = value.toByteArray(Charsets.UTF_8)
-            val take = minOf(bytes.size, 0xFFFF)
-            out.write(take and 0xFF)
-            out.write((take ushr 8) and 0xFF)
-            out.write(bytes, 0, take)
+            // u32 length prefix (mirrors Rust Writer). Oversized values
+            // refuse to encode instead of truncating: callers treat the
+            // exception as "fall back to the Kotlin path".
+            require(bytes.size <= MAX_BINARY_STRING_BYTES) {
+                "binary string too large: ${bytes.size} bytes"
+            }
+            u32(bytes.size)
+            out.write(bytes)
         }
 
         fun stringList(values: List<String>) = apply {
@@ -421,6 +496,13 @@ object RustDownloader {
 
         fun u8(): Int? = if (pos < bytes.size) bytes[pos++].toInt() and 0xFF else null
 
+        fun u16(): Int? {
+            if (pos + 2 > bytes.size) return null
+            val value = (bytes[pos].toInt() and 0xFF) or ((bytes[pos + 1].toInt() and 0xFF) shl 8)
+            pos += 2
+            return value
+        }
+
         fun f64(): Double? {
             if (pos + 8 > bytes.size) return null
             val value = ByteBuffer.wrap(bytes, pos, 8).order(ByteOrder.LITTLE_ENDIAN).double
@@ -429,9 +511,7 @@ object RustDownloader {
         }
 
         fun string(): String? {
-            if (pos + 2 > bytes.size) return null
-            val len = (bytes[pos].toInt() and 0xFF) or ((bytes[pos + 1].toInt() and 0xFF) shl 8)
-            pos += 2
+            val len = u32() ?: return null
             if (len < 0 || pos + len > bytes.size) return null
             val value = String(bytes, pos, len, Charsets.UTF_8)
             pos += len
@@ -490,12 +570,15 @@ object RustDownloader {
         }
     }
 
-    /** Library-index search: binary request in, ordered ids out (null = fallback). */
+    /**
+     * Library-index search: binary request in, primitive `long[]` of
+     * ordered ids out (null = fallback). No intermediate ByteArray
+     * codec roundtrip on this hot path any more.
+     */
     fun libIndexSearch(payload: ByteArray): List<Long>? {
         if (!isAvailable) return null
         return try {
-            val raw = nativeLibIndexSearch(payload) ?: return null
-            BinaryReader(raw).ids()
+            nativeLibIndexSearch(payload)?.toList()
         } catch (e: Throwable) {
             logcat(LogPriority.ERROR, e)
             null
@@ -524,7 +607,7 @@ object RustDownloader {
 
     private external fun nativeLibIndexDelete(payload: ByteArray): Int
 
-    private external fun nativeLibIndexSearch(payload: ByteArray): ByteArray?
+    private external fun nativeLibIndexSearch(payload: ByteArray): LongArray?
 
     private external fun nativeFetchToFile(
         url: String,
@@ -533,11 +616,18 @@ object RustDownloader {
         etagCachePath: String,
         perHostLimit: Int,
         ratePerHostPerSec: Double,
+        requestId: Long,
     ): String?
 
-    private external fun nativeListCbzEntries(path: String): String?
+    private external fun nativeCancelFetch(requestId: Long)
 
-    private external fun nativeStoredEntrySlice(path: String, entryName: String): String?
+    private external fun nativeCancelFetchGeneration(generation: Long)
+
+    private external fun nativeWarmupClient()
+
+    private external fun nativePollProgress(manifestPath: String, ack: Boolean): String?
+
+    private external fun nativeListCbzEntriesBinary(path: String): ByteArray?
 
     private external fun nativeExtractStoredEntry(path: String, entryName: String, destPath: String): String?
 

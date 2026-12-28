@@ -35,6 +35,7 @@ import uy.kohesive.injekt.api.get
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.PriorityBlockingQueue
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.concurrent.atomics.incrementAndFetch
@@ -84,6 +85,16 @@ internal class HttpPageLoader(
      * Caps the loads running at once at the reader threads setting, retries loaded outside the queue included.
      */
     private val loadPermits = Semaphore(readerThreads)
+
+    /**
+     * Per-loader fetch generation: every recycle bumps the identity of
+     * this loader's Rust fetches, so one coarse cancel call aborts all
+     * of this chapter's in-flight streams when the reader moves on.
+     */
+    private val fetchGeneration = FETCH_GENERATION.incrementAndGet()
+
+    private fun fetchRequestId(page: ReaderPage): Long =
+        (fetchGeneration shl 32) or (page.index + 1).toLong()
     // KMK <--
 
     init {
@@ -175,6 +186,11 @@ internal class HttpPageLoader(
                         queue.remove(it)
                     }
                 }
+                // KMK -->
+                // Fast scroll / chapter jump: abort this page's Rust
+                // HTTP stream right away (frees its per-host gate slot).
+                RustDownloader.cancelFetch(fetchRequestId(page))
+                // KMK <--
             }
         }
     }
@@ -210,6 +226,9 @@ internal class HttpPageLoader(
         super.recycle()
         scope.cancel()
         queue.clear()
+        // KMK -->
+        RustDownloader.cancelFetchGeneration(fetchGeneration)
+        // KMK <--
 
         // Cache current page list progress for online chapters to allow a faster reopen
         chapter.pages?.let { pages ->
@@ -297,15 +316,18 @@ internal class HttpPageLoader(
         val etagCacheFile = File(parent, "rust_reader_etag.tsv")
         return try {
             val headers = JSONArray()
-            val sourceHeaders = source.headers
-            for (i in 0 until sourceHeaders.size) {
+            // Final per-page headers from the source's imageRequest()
+            // (base source headers + per-page Referer/User-Agent etc.).
+            // Non-GET requests throw here and keep the OkHttp path.
+            val requestHeaders = source.imageRequestHeaders(page)
+            for (i in 0 until requestHeaders.size) {
                 headers.put(
                     JSONArray()
-                        .put(sourceHeaders.name(i))
-                        .put(sourceHeaders.value(i)),
+                        .put(requestHeaders.name(i))
+                        .put(requestHeaders.value(i)),
                 )
             }
-            if (sourceHeaders.get("Cookie") == null) {
+            if (requestHeaders.get("Cookie") == null) {
                 val cookies = try {
                     source.client.cookieJar.loadForRequest(imageUrl.toHttpUrl())
                 } catch (e: Exception) {
@@ -323,6 +345,7 @@ internal class HttpPageLoader(
                 etagCachePath = etagCacheFile.absolutePath,
                 perHostLimit = readerThreads,
                 ratePerHostPerSec = 0.0,
+                requestId = fetchRequestId(page),
             ) ?: return false
             if (result.optLong("bytes", 0) <= 0) return false
             chapterCache.putImageFileToCache(imageUrl, tmpFile)
@@ -377,6 +400,12 @@ internal class HttpPageLoader(
             }
         }
     }
+
+    // KMK -->
+    private companion object {
+        val FETCH_GENERATION = AtomicLong(0)
+    }
+    // KMK <--
 
     // EXH -->
     fun boostPage(page: ReaderPage) {

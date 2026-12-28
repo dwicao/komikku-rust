@@ -483,6 +483,14 @@ fn encode_webp(img: &image::DynamicImage) -> Option<Vec<u8>> {
 /// transcodes that are not smaller, and no-op option sets.
 pub fn process_image_bytes(input: &[u8], options: &ProcessOptions) -> Option<Vec<u8>> {
     let info = probe_bytes(input)?;
+    // JPEG fast path: `image` 0.25 has no lossy WebP encoder, so a JPEG
+    // that is not being cropped can only be copied through untouched
+    // (lossless-WebP re-encode of a JPEG is never smaller in practice).
+    // Skipping before decode saves the whole pixel pipeline on the
+    // common color-manhwa case. PNGs still take the transcode path.
+    if info.format == "jpeg" && !options.crop_margins {
+        return None;
+    }
     let mut img = decode_guarded(input, options.max_pixels)?;
     let mut changed = false;
 
@@ -505,6 +513,11 @@ pub fn process_image_bytes(input: &[u8], options: &ProcessOptions) -> Option<Vec
         }
     }
 
+    // Uncropped JPEGs keep their original bytes even after a crop-enabled
+    // decode: no pixels changed, and lossless WebP cannot beat the JPEG.
+    if info.format == "jpeg" && !changed {
+        return None;
+    }
     if options.to_webp_quality.is_some() {
         if info.format != "webp" {
             if let Some(encoded) = encode_webp(&img) {
@@ -750,6 +763,31 @@ mod tests {
             image::Rgba([255, 255, 255, 255]),
         )));
         assert_eq!(process_image_bytes(&blank, &options), None);
+    }
+
+    #[test]
+    fn process_jpeg_uncropped_is_skipped_without_decode() {
+        // Real JPEG bytes via the image crate encoder.
+        let img = image::DynamicImage::new_rgb8(16, 16);
+        let mut jpeg = Vec::new();
+        {
+            let mut cursor = std::io::Cursor::new(&mut jpeg);
+            img.write_to(&mut cursor, image::ImageFormat::Jpeg).unwrap();
+        }
+        assert_eq!(probe_bytes(&jpeg).unwrap().format, "jpeg");
+        // Crop off: skipped before any decode (passthrough).
+        let plain = ProcessOptions {
+            to_webp_quality: Some(80),
+            ..ProcessOptions::default()
+        };
+        assert!(process_image_bytes(&jpeg, &plain).is_none());
+        // Crop on but nothing to trim (solid color): still passthrough.
+        let cropping = ProcessOptions {
+            crop_margins: true,
+            to_webp_quality: Some(80),
+            ..ProcessOptions::default()
+        };
+        assert!(process_image_bytes(&jpeg, &cropping).is_none());
     }
 
     #[test]

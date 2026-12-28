@@ -8,4 +8,4 @@ license = "Apache-2.0"
 [dependencies]
 komikku-core = { path = "../komikku-core" }
 tokio = { version = "1", features = ["time", "fs", "io-util"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "stream", "gzip", "brotli", "http2"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "gzip", "brotli", "http2"] }

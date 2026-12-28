@@ -104,6 +104,41 @@ pub type CoreResult<T> = Result<T, CoreError>;
 
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
+// ---------------------------------------------------------------------------
+// Background thread priority (Android)
+// ---------------------------------------------------------------------------
+
+static PRIORITY_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Lowers the *calling* thread's scheduling priority to Android's
+/// background level (`THREAD_PRIORITY_BACKGROUND` = nice 10) so bulk
+/// downloads, CBZ optimization, and thumbnail generation never steal CPU
+/// from Compose scrolling on big.LITTLE SoCs.
+///
+/// Applied via Tokio's `on_thread_start` to the shared runtime's worker
+/// and blocking-pool threads only. Latency-sensitive foreground work that
+/// runs on Kotlin caller threads (reader entry lookup, library search,
+/// visible-page fetch blocked in JNI) is never lowered: the priority is
+/// per-thread and those callers never invoke this. Failures (older
+/// kernels, missing permission) are logged once and otherwise ignored —
+/// priority is a politeness hint, never a correctness requirement.
+/// No-op on host builds.
+pub fn lower_current_thread_priority() {
+    #[cfg(target_os = "android")]
+    {
+        // SAFETY: setpriority with our own pid-space "which" and who=0
+        // (current thread for PRIO_PROCESS on Linux/Android) only affects
+        // the calling thread; the return value is always safe to read.
+        let result = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
+        if result != 0 && !PRIORITY_WARNED.swap(true, Ordering::Relaxed) {
+            log::warn!("setpriority(THREAD_PRIORITY_BACKGROUND) failed; continuing at default priority");
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+    }
+}
+
 /// The process-wide Tokio runtime, created lazily on first use.
 ///
 /// Worker count is clamped to 2..=4 threads: enough parallelism for
@@ -119,6 +154,7 @@ pub fn shared_runtime() -> &'static tokio::runtime::Runtime {
             .clamp(2, 4);
         match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers)
+            .on_thread_start(lower_current_thread_priority)
             .enable_all()
             .build()
         {
@@ -149,6 +185,7 @@ pub fn new_runtime() -> CoreResult<tokio::runtime::Runtime> {
         .clamp(2, 4);
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
+        .on_thread_start(lower_current_thread_priority)
         .enable_all()
         .build()
         .map_err(|e| CoreError::Runtime(e.to_string()))

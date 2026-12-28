@@ -33,11 +33,9 @@ object RustChapterRecognition {
             val payload = BinaryCodec.writeChapterParseRequest(
                 listOf(Triple(mangaTitle, chapterName, chapterNumber)),
             )
-            val raw = nativeParseChapterNumbersBinary(payload)
-            if (raw != null) {
-                val values = BinaryCodec.readDoubles(raw)
-                if (!values.isNullOrEmpty()) return values[0]
-            }
+            // Primitive double[] straight from Rust: no codec roundtrip.
+            val values = nativeParseChapterNumbersBinary(payload)
+            if (!values.isNullOrEmpty()) return values[0]
         } catch (e: Throwable) {
             // fall through to the JSON bridge
         }
@@ -53,16 +51,19 @@ object RustChapterRecognition {
     }
 
     // KMK -->
-    private external fun nativeParseChapterNumbersBinary(payload: ByteArray): ByteArray?
+    private external fun nativeParseChapterNumbersBinary(payload: ByteArray): DoubleArray?
 
     /**
      * Minimal little-endian codec mirroring `komikku_domain::binary`
      * (the domain module cannot depend on the app's RustDownloader).
      * Chapter-parse request: `u32 count`, per item `string title`,
-     * `string name`, `u8 hasKnown`, `f64 known?`. Response: `u32 count`
-     * + `f64` each.
+     * `string name`, `u8 hasKnown`, `f64 known?` (strings are
+     * u32-length-prefixed UTF-8). Response: primitive `double[]`
+     * returned directly by Rust, no decoding needed here.
      */
     private object BinaryCodec {
+        private const val MAX_STRING_BYTES = 16 * 1024 * 1024
+
         fun writeChapterParseRequest(items: List<Triple<String, String, Double?>>): ByteArray {
             val out = java.io.ByteArrayOutputStream()
             writeU32(out, items.size)
@@ -77,22 +78,6 @@ object RustChapterRecognition {
                 }
             }
             return out.toByteArray()
-        }
-
-        fun readDoubles(bytes: ByteArray): List<Double>? {
-            if (bytes.size < 4) return null
-            var pos = 0
-            val count = readU32(bytes, pos) ?: return null
-            pos += 4
-            if (count < 0 || count > 1_000_000) return null
-            val out = ArrayList<Double>(count)
-            repeat(count) {
-                if (pos + 8 > bytes.size) return null
-                val bits = readU64(bytes, pos)
-                pos += 8
-                out.add(java.lang.Double.longBitsToDouble(bits))
-            }
-            return out
         }
 
         private fun writeU32(out: java.io.ByteArrayOutputStream, value: Int) {
@@ -112,26 +97,13 @@ object RustChapterRecognition {
 
         private fun writeString(out: java.io.ByteArrayOutputStream, value: String) {
             val bytes = value.toByteArray(Charsets.UTF_8)
-            val take = minOf(bytes.size, 0xFFFF)
-            out.write(take and 0xFF)
-            out.write((take ushr 8) and 0xFF)
-            out.write(bytes, 0, take)
-        }
-
-        private fun readU32(bytes: ByteArray, pos: Int): Int? {
-            if (pos + 4 > bytes.size) return null
-            return (bytes[pos].toInt() and 0xFF) or
-                ((bytes[pos + 1].toInt() and 0xFF) shl 8) or
-                ((bytes[pos + 2].toInt() and 0xFF) shl 16) or
-                ((bytes[pos + 3].toInt() and 0xFF) shl 24)
-        }
-
-        private fun readU64(bytes: ByteArray, pos: Int): Long {
-            var value = 0L
-            for (i in 7 downTo 0) {
-                value = (value shl 8) or (bytes[pos + i].toLong() and 0xFF)
+            // u32 length prefix (mirrors Rust Writer); refuse oversized
+            // values instead of truncating (caller catches -> JSON path).
+            require(bytes.size <= MAX_STRING_BYTES) {
+                "binary string too large: ${bytes.size} bytes"
             }
-            return value
+            writeU32(out, bytes.size)
+            out.write(bytes)
         }
     }
     // KMK <--
