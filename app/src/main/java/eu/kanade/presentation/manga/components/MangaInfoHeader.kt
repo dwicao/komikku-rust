@@ -173,7 +173,7 @@ fun MangaInfoBox(
                         colors = backdropGradientColors,
                         startY = size.height / 2,
                     )
-                    onDrawBehind {
+                    onDrawWithContent {
                         drawContent()
                         drawRect(brush = brush)
                     }
