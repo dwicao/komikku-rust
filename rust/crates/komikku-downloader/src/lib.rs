@@ -924,7 +924,11 @@ pub extern "system" fn Java_tachiyomi_domain_chapter_service_RustChapterRecognit
 // compact results out); no per-item calls, no image bytes over JNI.
 
 fn jni_byte_array_arg(env: &mut JNIEnv<'_>, array: &JByteArray<'_>) -> Option<Vec<u8>> {
-    let guard = env.get_byte_array_elements(array).ok()?;
+    // jni 0.21 replaced get_byte_array_elements with the generic
+    // get_array_elements. NoCopyBack is safe here: we only read through
+    // the guard and copy everything out before it is dropped.
+    let guard = unsafe { env.get_array_elements::<jbyte>(array, jni::ReleaseMode::NoCopyBack) }
+        .ok()?;
     Some(guard.iter().map(|b| *b as u8).collect())
 }
 
