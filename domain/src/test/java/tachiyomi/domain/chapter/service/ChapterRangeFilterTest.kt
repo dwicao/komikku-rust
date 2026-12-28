@@ -10,62 +10,66 @@ import tachiyomi.domain.chapter.model.Chapter
 class ChapterRangeFilterTest {
 
     @Test
-    fun `filterByChapterRange is inclusive of both bounds`() {
-        val chapters = listOf(49.0, 50.0, 75.0, 100.0, 101.0).map { chapter(it) }
+    fun `filterByChapterPosition is inclusive of both bounds`() {
+        val chapters = (1..5).map { chapter(it.toDouble()) }
 
-        chapters.filterByChapterRange(50.0, 100.0, unreadOnly = false)
-            .map { it.chapterNumber } shouldBe listOf(50.0, 75.0, 100.0)
+        chapters.filterByChapterPosition(2, 4)
+            .map { it.chapterNumber } shouldBe listOf(2.0, 3.0, 4.0)
     }
 
     @Test
-    fun `filterByChapterRange supports fractional chapter numbers`() {
-        val chapters = listOf(10.0, 10.5, 11.0).map { chapter(it) }
+    fun `filterByChapterPosition covers every chapter regardless of numbering`() {
+        // The reported case: 78 chapters whose parsed numbers start at 0
+        // and are partially unparseable (-1). Position 1..78 must still
+        // select all of them, in list order.
+        val chapters = (0..77).map { index ->
+            chapter(if (index % 10 == 0) -1.0 else index.toDouble())
+        }
 
-        chapters.filterByChapterRange(10.0, 11.0, unreadOnly = false)
-            .map { it.chapterNumber } shouldBe listOf(10.0, 10.5, 11.0)
-        chapters.filterByChapterRange(11.0, 12.0, unreadOnly = false)
-            .map { it.chapterNumber } shouldBe listOf(11.0)
+        chapters.filterByChapterPosition(1, 78) shouldBe chapters
     }
 
     @Test
-    fun `filterByChapterRange excludes unrecognized chapter numbers`() {
-        val chapters = listOf(-1.0, 0.0, 1.0).map { chapter(it) }
+    fun `filterByChapterPosition clamps the end bound to the list size`() {
+        val chapters = (1..3).map { chapter(it.toDouble()) }
 
-        chapters.filterByChapterRange(0.0, 10.0, unreadOnly = false)
-            .map { it.chapterNumber } shouldBe listOf(0.0, 1.0)
+        chapters.filterByChapterPosition(1, 999) shouldBe chapters
+        chapters.filterByChapterPosition(3, 999)
+            .map { it.chapterNumber } shouldBe listOf(3.0)
     }
 
     @Test
-    fun `filterByChapterRange can restrict to unread chapters`() {
-        val chapters = listOf(
-            chapter(1.0, read = true),
-            chapter(2.0, read = false),
-            chapter(3.0, read = true),
-        )
+    fun `filterByChapterPosition clamps a start bound below 1 to the first chapter`() {
+        val chapters = (1..3).map { chapter(it.toDouble()) }
 
-        chapters.filterByChapterRange(1.0, 3.0, unreadOnly = true)
-            .map { it.chapterNumber } shouldBe listOf(2.0)
-        chapters.filterByChapterRange(1.0, 3.0, unreadOnly = false)
-            .map { it.chapterNumber } shouldBe listOf(1.0, 2.0, 3.0)
+        chapters.filterByChapterPosition(0, 2)
+            .map { it.chapterNumber } shouldBe listOf(1.0, 2.0)
     }
 
     @Test
-    fun `filterByChapterRange preserves input order`() {
+    fun `filterByChapterPosition preserves input order`() {
         val chapters = listOf(3.0, 1.0, 2.0).map { chapter(it) }
 
-        chapters.filterByChapterRange(1.0, 3.0, unreadOnly = false)
-            .map { it.chapterNumber } shouldBe listOf(3.0, 1.0, 2.0)
+        chapters.filterByChapterPosition(1, 2)
+            .map { it.chapterNumber } shouldBe listOf(3.0, 1.0)
     }
 
     @Test
-    fun `filterByChapterRange returns empty when from is greater than to`() {
-        val chapters = listOf(1.0, 50.0, 100.0).map { chapter(it) }
+    fun `filterByChapterPosition returns empty when from is greater than to`() {
+        val chapters = (1..3).map { chapter(it.toDouble()) }
 
-        chapters.filterByChapterRange(100.0, 50.0, unreadOnly = false) shouldBe emptyList()
+        chapters.filterByChapterPosition(3, 1) shouldBe emptyList()
     }
 
-    private fun chapter(number: Double, read: Boolean = false) = Chapter.create().copy(
+    @Test
+    fun `filterByChapterPosition returns empty when from is beyond the list`() {
+        val chapters = (1..3).map { chapter(it.toDouble()) }
+
+        chapters.filterByChapterPosition(4, 9) shouldBe emptyList()
+        emptyList<Chapter>().filterByChapterPosition(1, 9) shouldBe emptyList()
+    }
+
+    private fun chapter(number: Double) = Chapter.create().copy(
         chapterNumber = number,
-        read = read,
     )
 }

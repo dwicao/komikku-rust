@@ -129,7 +129,7 @@ import tachiyomi.domain.chapter.model.Chapter
 import tachiyomi.domain.chapter.model.ChapterUpdate
 import tachiyomi.domain.chapter.model.NoChaptersException
 import tachiyomi.domain.chapter.service.calculateChapterGap
-import tachiyomi.domain.chapter.service.filterByChapterRange
+import tachiyomi.domain.chapter.service.filterByChapterPosition
 import tachiyomi.domain.chapter.service.getChapterSort
 import tachiyomi.domain.library.service.LibraryPreferences
 import tachiyomi.domain.libraryUpdateError.interactor.DeleteLibraryUpdateErrors
@@ -1366,23 +1366,13 @@ class MangaScreenModel(
 
     // KMK -->
     fun getDownloadRangePreview(
-        from: Double,
-        to: Double,
+        from: Int,
+        to: Int,
         unreadOnly: Boolean,
-    ): DownloadRangePreview {
-        val candidates = getRangeCandidateChapters()
-        val matched = candidates.filterByChapterRange(from, to, unreadOnly)
-        return DownloadRangePreview(
-            count = matched.size,
-            firstChapterName = matched.firstOrNull()?.name,
-            lastChapterName = matched.lastOrNull()?.name,
-            unknownNumberCount = candidates.count { !it.isRecognizedNumber },
-        )
-    }
+    ): DownloadRangePreview = resolveDownloadRange(from, to, unreadOnly).second
 
-    fun downloadChaptersInRange(from: Double, to: Double, unreadOnly: Boolean) {
-        val chaptersToDownload = getRangeCandidateChapters()
-            .filterByChapterRange(from, to, unreadOnly)
+    fun downloadChaptersInRange(from: Int, to: Int, unreadOnly: Boolean) {
+        val chaptersToDownload = resolveDownloadRange(from, to, unreadOnly).first
         if (chaptersToDownload.isEmpty()) {
             screenModelScope.launch {
                 snackbarHostState.showSnackbar(
@@ -1394,11 +1384,46 @@ class MangaScreenModel(
         startDownload(chaptersToDownload, false)
     }
 
-    private fun getRangeCandidateChapters(): List<Chapter> {
-        val chapterItems = if (skipFiltered) filteredChapters.orEmpty() else allChapters.orEmpty()
-        return chapterItems
-            .filter { (_, dlStatus) -> dlStatus == Download.State.NOT_DOWNLOADED }
-            .map { it.chapter }
+    /**
+     * Resolves a download range against the chapter list as currently
+     * shown. Positions are 1-based indexes into that list, so they stay
+     * meaningful no matter how a source numbers its chapters (0-based,
+     * unparseable, duplicated, ...). Already-downloaded chapters inside
+     * the slice are always skipped, as are read chapters when
+     * [unreadOnly] is set; every exclusion is counted in the preview.
+     * Preview and download share this resolver so the counts shown to
+     * the user are exactly the chapters that get queued.
+     */
+    private fun resolveDownloadRange(
+        from: Int,
+        to: Int,
+        unreadOnly: Boolean,
+    ): Pair<List<Chapter>, DownloadRangePreview> {
+        val shownItems = filteredChapters.orEmpty()
+        val slicedItems = shownItems.filterByChapterPosition(from, to)
+        val eligibleItems = slicedItems.filter { item ->
+            item.downloadState == Download.State.NOT_DOWNLOADED &&
+                (!unreadOnly || !item.chapter.read)
+        }
+        val chapters = eligibleItems.map { it.chapter }
+        val preview = DownloadRangePreview(
+            count = chapters.size,
+            firstChapterName = chapters.firstOrNull()?.name,
+            lastChapterName = chapters.lastOrNull()?.name,
+            totalShownCount = shownItems.size,
+            alreadyDownloadedCount = slicedItems.count {
+                it.downloadState != Download.State.NOT_DOWNLOADED
+            },
+            readExcludedCount = if (unreadOnly) {
+                slicedItems.count {
+                    it.downloadState == Download.State.NOT_DOWNLOADED && it.chapter.read
+                }
+            } else {
+                0
+            },
+            hiddenByFiltersCount = (allChapters.orEmpty().size - shownItems.size).coerceAtLeast(0),
+        )
+        return chapters to preview
     }
     // KMK <--
 

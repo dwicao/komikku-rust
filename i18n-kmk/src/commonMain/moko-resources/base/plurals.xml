@@ -1,11 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <plurals name="download_range_shown">
+        <item quantity="one">%1$d chapter shown</item>
+        <item quantity="other">%1$d chapters shown</item>
+    </plurals>
     <plurals name="download_range_will_download">
         <item quantity="one">%1$d chapter will be downloaded</item>
         <item quantity="other">%1$d chapters will be downloaded</item>
     </plurals>
-    <plurals name="download_range_skipped_unknown">
-        <item quantity="one">%1$d chapter without a chapter number will be skipped</item>
-        <item quantity="other">%1$d chapters without a chapter number will be skipped</item>
+    <plurals name="download_range_already_downloaded">
+        <item quantity="one">%1$d chapter already downloaded will be skipped</item>
+        <item quantity="other">%1$d chapters already downloaded will be skipped</item>
+    </plurals>
+    <plurals name="download_range_read_skipped">
+        <item quantity="one">%1$d read chapter will be skipped</item>
+        <item quantity="other">%1$d read chapters will be skipped</item>
+    </plurals>
+    <plurals name="download_range_hidden_by_filters">
+        <item quantity="one">%1$d chapter hidden by chapter filters is not included</item>
+        <item quantity="other">%1$d chapters hidden by chapter filters are not included</item>
     </plurals>
 </resources>

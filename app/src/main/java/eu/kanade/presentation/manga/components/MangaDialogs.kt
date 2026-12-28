@@ -243,24 +243,29 @@ data class DownloadRangePreview(
     val count: Int,
     val firstChapterName: String?,
     val lastChapterName: String?,
-    val unknownNumberCount: Int,
+    val totalShownCount: Int,
+    val alreadyDownloadedCount: Int,
+    val readExcludedCount: Int,
+    val hiddenByFiltersCount: Int,
 )
 
 @Composable
 fun DownloadRangeDialog(
     onDismissRequest: () -> Unit,
-    previewProvider: (from: Double?, to: Double?, unreadOnly: Boolean) -> DownloadRangePreview?,
-    onConfirm: (from: Double, to: Double, unreadOnly: Boolean) -> Unit,
+    previewProvider: (from: Int?, to: Int?, unreadOnly: Boolean) -> DownloadRangePreview?,
+    onConfirm: (from: Int, to: Int, unreadOnly: Boolean) -> Unit,
 ) {
     var fromText by rememberSaveable { mutableStateOf("") }
     var toText by rememberSaveable { mutableStateOf("") }
-    var onlyUnread by rememberSaveable { mutableStateOf(true) }
+    // An explicitly typed range means "these chapters": default to
+    // downloading read chapters too instead of silently skipping them.
+    var onlyUnread by rememberSaveable { mutableStateOf(false) }
 
-    // Accept both "." and "," as the decimal separator for inputs like 10.5
-    val from = fromText.trim().replace(',', '.').toDoubleOrNull()
-    val to = toText.trim().replace(',', '.').toDoubleOrNull()
-    val rangeValid = from != null && to != null && from >= 0 && to >= 0 && from <= to
-    val preview = if (from != null && to != null && from >= 0 && to >= 0 && from <= to) {
+    // Positions are 1-based indexes into the chapter list as shown.
+    val from = fromText.trim().toIntOrNull()
+    val to = toText.trim().toIntOrNull()
+    val rangeValid = from != null && to != null && from >= 1 && from <= to
+    val preview = if (from != null && to != null && from >= 1 && from <= to) {
         previewProvider(from, to, onlyUnread)
     } else {
         null
@@ -297,7 +302,7 @@ fun DownloadRangeDialog(
                     onValueChange = { fromText = it },
                     label = { Text(text = stringResource(KMR.strings.download_range_from)) },
                     singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Spacer(modifier = Modifier.height(12.dp))
@@ -306,7 +311,7 @@ fun DownloadRangeDialog(
                     onValueChange = { toText = it },
                     label = { Text(text = stringResource(KMR.strings.download_range_to)) },
                     singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Spacer(modifier = Modifier.height(12.dp))
@@ -331,6 +336,13 @@ fun DownloadRangeDialog(
                     Spacer(modifier = Modifier.height(12.dp))
                     Text(
                         text = pluralStringResource(
+                            KMR.plurals.download_range_shown,
+                            count = preview.totalShownCount,
+                            preview.totalShownCount,
+                        ),
+                    )
+                    Text(
+                        text = pluralStringResource(
                             KMR.plurals.download_range_will_download,
                             count = preview.count,
                             preview.count,
@@ -347,12 +359,30 @@ fun DownloadRangeDialog(
                             ),
                         )
                     }
-                    if (preview.unknownNumberCount > 0) {
+                    if (preview.alreadyDownloadedCount > 0) {
                         Text(
                             text = pluralStringResource(
-                                KMR.plurals.download_range_skipped_unknown,
-                                count = preview.unknownNumberCount,
-                                preview.unknownNumberCount,
+                                KMR.plurals.download_range_already_downloaded,
+                                count = preview.alreadyDownloadedCount,
+                                preview.alreadyDownloadedCount,
+                            ),
+                        )
+                    }
+                    if (preview.readExcludedCount > 0) {
+                        Text(
+                            text = pluralStringResource(
+                                KMR.plurals.download_range_read_skipped,
+                                count = preview.readExcludedCount,
+                                preview.readExcludedCount,
+                            ),
+                        )
+                    }
+                    if (preview.hiddenByFiltersCount > 0) {
+                        Text(
+                            text = pluralStringResource(
+                                KMR.plurals.download_range_hidden_by_filters,
+                                count = preview.hiddenByFiltersCount,
+                                preview.hiddenByFiltersCount,
                             ),
                         )
                     }
