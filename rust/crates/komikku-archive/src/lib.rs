@@ -1545,25 +1545,37 @@ mod tests {
 
     fn noise_png_bytes() -> Vec<u8> {
         use image::ImageEncoder as _;
+        // Gradient + mild noise saved with fast (bloated) PNG compression:
+        // the lossless WebP transcode deterministically wins against it.
         let mut state: u32 = 0x9E37_79B9;
         let mut next = move || {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (state >> 24) as u8
         };
         let mut img = image::RgbaImage::new(160, 160);
-        for pixel in img.pixels_mut() {
-            *pixel = image::Rgba([next(), next(), next(), 255]);
+        for (x, y, pixel) in img.enumerate_pixels_mut() {
+            let noise = next() % 24;
+            *pixel = image::Rgba([
+                ((x * 255 / 160) as u8).saturating_add(noise),
+                ((y * 255 / 160) as u8).saturating_add(noise),
+                128u8.saturating_add(noise),
+                255,
+            ]);
         }
         let rgba = image::DynamicImage::ImageRgba8(img).to_rgba8();
         let mut out = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut out)
-            .write_image(
-                rgba.as_raw(),
-                rgba.width(),
-                rgba.height(),
-                image::ExtendedColorType::Rgba8,
-            )
-            .expect("png encode");
+        image::codecs::png::PngEncoder::new_with_quality(
+            &mut out,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Adaptive,
+        )
+        .write_image(
+            rgba.as_raw(),
+            rgba.width(),
+            rgba.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .expect("png encode");
         out
     }
 

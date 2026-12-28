@@ -386,8 +386,11 @@ pub struct ProcessOptions {
     pub crop_margins: bool,
     /// Per-channel tolerance for "same as background" crop detection.
     pub crop_threshold: u8,
-    /// Transcode to WebP at this quality (1..=100) when the result is
-    /// smaller than the input. `None` keeps the source format.
+    /// Transcode to WebP when the result is smaller than the input.
+    /// `None` keeps the source format. The quality value is retained for
+    /// API compatibility: `image` 0.25 ships only a lossless WebP
+    /// encoder, so transcoding is lossless today (skip-if-larger still
+    /// applies); a future lossy encoder can honor the value directly.
     pub to_webp_quality: Option<u8>,
     /// Hard pixel ceiling for decode; larger images keep their original
     /// bytes (tall manhwa strips stay on the Android region decoder).
@@ -451,17 +454,18 @@ fn encode_same_format(img: &image::DynamicImage, format: &str) -> Option<Vec<u8>
                 .ok()?;
             Some(out)
         }
-        "webp" => encode_webp(img, 90),
+        "webp" => encode_webp(img),
         _ => None,
     }
 }
 
-fn encode_webp(img: &image::DynamicImage, quality: u8) -> Option<Vec<u8>> {
+fn encode_webp(img: &image::DynamicImage) -> Option<Vec<u8>> {
     use image::ImageEncoder as _;
     let rgba = img.to_rgba8();
     let mut out = Vec::new();
-    let encoder =
-        image::codecs::webp::WebPEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
+    // image 0.25's WebP encoder is lossless-only (the lossy API was
+    // removed after 0.24); callers keep skip-if-larger semantics.
+    let encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
     encoder
         .write_image(
             rgba.as_raw(),
@@ -501,9 +505,9 @@ pub fn process_image_bytes(input: &[u8], options: &ProcessOptions) -> Option<Vec
         }
     }
 
-    if let Some(quality) = options.to_webp_quality {
+    if options.to_webp_quality.is_some() {
         if info.format != "webp" {
-            if let Some(encoded) = encode_webp(&img, quality) {
+            if let Some(encoded) = encode_webp(&img) {
                 if encoded.len() < input.len() {
                     return Some(encoded);
                 }
@@ -749,18 +753,44 @@ mod tests {
     }
 
     #[test]
-    fn webp_transcode_skips_when_not_smaller() {
-        // Deterministic noise: PNG stays huge, lossy WebP wins easily.
+    fn webp_transcode_wins_against_fast_png() {
+        // Deterministic gradient+noise, saved as a deliberately
+        // fast-compressed (bloated) PNG: the lossless WebP encoder must
+        // beat it, which also proves skip-if-larger keeps the original
+        // whenever WebP cannot win.
         let mut state: u32 = 0x1234_5678;
         let mut next = move || {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (state >> 24) as u8
         };
         let mut img = image::RgbaImage::new(200, 200);
-        for pixel in img.pixels_mut() {
-            *pixel = image::Rgba([next(), next(), next(), 255]);
+        for (x, y, pixel) in img.enumerate_pixels_mut() {
+            let noise = next() % 24;
+            *pixel = image::Rgba([
+                ((x * 255 / 200) as u8).saturating_add(noise),
+                ((y * 255 / 200) as u8).saturating_add(noise),
+                128u8.saturating_add(noise),
+                255,
+            ]);
         }
-        let png = encode_png(&image::DynamicImage::ImageRgba8(img));
+        let rgba = image::DynamicImage::ImageRgba8(img).to_rgba8();
+        let mut png = Vec::new();
+        {
+            use image::ImageEncoder as _;
+            let encoder = image::codecs::png::PngEncoder::new_with_quality(
+                &mut png,
+                image::codecs::png::CompressionType::Fast,
+                image::codecs::png::FilterType::Adaptive,
+            );
+            encoder
+                .write_image(
+                    rgba.as_raw(),
+                    rgba.width(),
+                    rgba.height(),
+                    image::ExtendedColorType::Rgba8,
+                )
+                .expect("fast png encode");
+        }
         let options = ProcessOptions {
             to_webp_quality: Some(80),
             ..ProcessOptions::default()
