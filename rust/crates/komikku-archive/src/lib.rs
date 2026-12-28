@@ -16,7 +16,7 @@
 //! ZIP64 archives are rejected with a typed error instead of misreading.
 
 use std::fmt;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -1292,7 +1292,6 @@ pub fn remove_tmp_files(path: &Path) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
 
     fn token() -> komikku_core::CancellationToken {
         komikku_core::CancellationToken::new()
