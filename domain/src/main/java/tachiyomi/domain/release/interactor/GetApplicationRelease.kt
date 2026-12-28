@@ -136,8 +136,14 @@ internal fun parseReleaseVersion(isPreview: Boolean, versionTag: String): List<I
         // Removes prefixes like "r"
         versionTag.replace("[^\\d.]".toRegex(), "").toIntOrNull()?.let(::listOf)
     } else {
-        // Removes prefixes like "v"
-        versionTag.substringBefore('-')
+        // Removes prefixes like "v" or "rust-v". The version proper starts
+        // at the first digit: cutting at the first '-' instead would break
+        // "rust-v1.14.3.3" down to "rust". A '-' suffix after the numbers
+        // (debug commit counts like "1.14.2-1234") is still ignored.
+        val versionStart = versionTag.indexOfFirst { it.isDigit() }
+        if (versionStart < 0) return null
+        versionTag.substring(versionStart)
+            .substringBefore('-')
             .replace("[^\\d.]".toRegex(), "")
             .split(".")
             .map { it.toIntOrNull() ?: return null }
