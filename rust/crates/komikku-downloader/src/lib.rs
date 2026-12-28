@@ -311,20 +311,24 @@ fn update_progress(manifest_path: &str, progress: &Progress, finished: bool) {
     if manifest_path.is_empty() {
         return;
     }
+    // The stored snapshot's own `finished` flag is authoritative for
+    // pollers, so keep it in sync with the terminal marker here rather
+    // than trusting every caller to set both.
+    let mut snapshot = progress.clone();
+    if finished {
+        snapshot.finished = true;
+    }
     let registry = progress_registry();
     let mut map = lock(registry);
     match map.get_mut(manifest_path) {
         Some(entry) => {
-            entry.snapshot = progress.clone();
+            entry.snapshot = snapshot;
             entry.finished = finished;
         }
         None => {
             map.insert(
                 manifest_path.to_string(),
-                RegisteredProgress {
-                    snapshot: progress.clone(),
-                    finished,
-                },
+                RegisteredProgress { snapshot, finished },
             );
         }
     }
