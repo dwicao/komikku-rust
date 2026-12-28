@@ -57,28 +57,29 @@ fn is_stopped() -> bool {
 /// Per-host gates, shared across all concurrent chapter calls in the process.
 /// The gate implementation itself lives in `komikku-network` (Phase 4).
 static HOSTS: OnceLock<Mutex<HashMap<String, Arc<HostGate>>>> = OnceLock::new();
-/// Global in-flight semaphore, created from the first call's `global_limit`.
-static GLOBAL_SEM: OnceLock<Mutex<Arc<tokio::sync::Semaphore>>> = OnceLock::new();
+/// Global in-flight semaphore plus its current capacity, created from
+/// the first call's `global_limit`.
+static GLOBAL_SEM: OnceLock<Mutex<(Arc<tokio::sync::Semaphore>, usize)>> = OnceLock::new();
 
 /// The process-wide global in-flight semaphore, resized when a later
 /// batch asks for a different `global_limit` (the old `OnceLock` froze
 /// the first batch's limit forever). Growing adds permits in place;
 /// shrinking swaps in a fresh semaphore — pages already holding permits
 /// on the old one finish against it, new pages use the new cap.
+/// Capacity is tracked explicitly because `available_permits()` counts
+/// only currently-free permits, not total capacity.
 fn global_semaphore(limit: usize) -> Arc<tokio::sync::Semaphore> {
-    let cell = GLOBAL_SEM.get_or_init(|| Mutex::new(Arc::new(tokio::sync::Semaphore::new(1))));
+    let cell = GLOBAL_SEM
+        .get_or_init(|| Mutex::new((Arc::new(tokio::sync::Semaphore::new(1)), 1)));
     let mut current = lock(cell);
     let target = limit.max(1);
-    if current.available_permits() < target {
-        let missing = target - current.available_permits();
-        if current.add_permits(missing).is_ok() {
-            return current.clone();
-        }
+    if current.1 < target {
+        current.0.add_permits(target - current.1);
+        current.1 = target;
+    } else if current.1 > target {
+        *current = (Arc::new(tokio::sync::Semaphore::new(target)), target);
     }
-    if current.available_permits() > target {
-        *current = Arc::new(tokio::sync::Semaphore::new(target));
-    }
-    current.clone()
+    current.0.clone()
 }
 
 fn default_global_limit() -> usize {
