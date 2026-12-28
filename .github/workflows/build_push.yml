@@ -27,6 +27,14 @@ jobs:
   build:
     name: Build app
     runs-on: 'ubuntu-24.04'
+    # KMK -->
+    # The secrets context is not available in step `if:` expressions, so
+    # secret presence is precomputed here for conditional steps below.
+    env:
+      HAS_GOOGLE_SERVICES: ${{ secrets.GOOGLE_SERVICES_JSON != '' }}
+      HAS_GOOGLE_CLIENT_SECRETS: ${{ secrets.GOOGLE_CLIENT_SECRETS_JSON != '' }}
+      HAS_SIGNING_KEY: ${{ secrets.SIGNING_KEY != '' }}
+    # KMK <--
 
     steps:
       - name: Clone repo
@@ -58,7 +66,7 @@ jobs:
       # Forks without the upstream secrets skip these files entirely
       # instead of writing empty files that break the build.
       - name: Write google-services.json
-        if: ${{ secrets.GOOGLE_SERVICES_JSON != '' }}
+        if: env.HAS_GOOGLE_SERVICES == 'true'
         uses: DamianReeves/write-file-action@6929a9a6d1807689191dcc8bbe62b54d70a32b42 # v1.3
         with:
           path: app/google-services.json
@@ -66,7 +74,7 @@ jobs:
           write-mode: overwrite
 
       - name: Write client_secrets.json
-        if: ${{ secrets.GOOGLE_CLIENT_SECRETS_JSON != '' }}
+        if: env.HAS_GOOGLE_CLIENT_SECRETS == 'true'
         uses: DamianReeves/write-file-action@6929a9a6d1807689191dcc8bbe62b54d70a32b42 # v1.3
         with:
           path: app/src/main/assets/client_secrets.json
@@ -110,7 +118,7 @@ jobs:
         # KMK -->
         # Preview APKs are already debug-signed; re-signing with the
         # release key only happens when the fork carries those secrets.
-        if: ${{ secrets.SIGNING_KEY != '' }}
+        if: env.HAS_SIGNING_KEY == 'true'
         # KMK <--
         uses: r0adkll/sign-android-release@f30bdd30588842ac76044ecdbd4b6d0e3e813478
         with:
