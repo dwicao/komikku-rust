@@ -16,7 +16,7 @@
 //! ZIP64 archives are rejected with a typed error instead of misreading.
 
 use std::fmt;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]

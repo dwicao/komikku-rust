@@ -1701,7 +1701,7 @@ mod tests {
             }
         }
         let registry = progress_registry();
-        let map = lock(registry);
+        let mut map = lock(registry);
         assert!(map.len() <= PROGRESS_REGISTRY_CAP);
         for index in 0..(PROGRESS_REGISTRY_CAP + 8) {
             map.remove(&format!("test-manifest-cap-{index}.json"));
