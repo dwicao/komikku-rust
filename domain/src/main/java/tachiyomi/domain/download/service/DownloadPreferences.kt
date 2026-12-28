@@ -59,6 +59,8 @@ class DownloadPreferences(
 
     // KMK -->
     val downloadCacheRenewInterval: Preference<Int> = preferenceStore.getInt("download_cache_renew_interval", 1)
+
+    val rustDownloadEngine: Preference<Boolean> = preferenceStore.getBoolean("rust_download_engine", true)
     // KMK <--
 
     companion object {

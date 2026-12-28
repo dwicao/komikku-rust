@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# KMK -->
+# Builds the Rust download engine for every Android ABI the app ships and
+# copies libkomikku_downloader.so into app/src/main/jniLibs/<abi>/.
+# The .so files are CI artifacts (gitignored); Gradle packages them from
+# jniLibs like any other native library. Requires: cargo (with the four
+# Android targets installed) and an Android NDK (found via $ANDROID_NDK_HOME,
+# $ANDROID_NDK_ROOT, then the newest $ANDROID_HOME/ndk/*).
+# <-- KMK
+set -euo pipefail
+
+cd "$(dirname "$0")/../.."
+
+NDK_DIR=""
+for cand in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}"; do
+  if [ -n "$cand" ] && [ -d "$cand" ]; then
+    NDK_DIR="$cand"
+    break
+  fi
+done
+if [ -z "$NDK_DIR" ]; then
+  for base in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "/usr/local/lib/android/sdk" "$HOME/Android/Sdk"; do
+    if [ -n "$base" ] && [ -d "$base/ndk" ]; then
+      NDK_DIR="$(ls -d "$base"/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+      [ -n "$NDK_DIR" ] && break
+    fi
+  done
+fi
+if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+  echo "ERROR: Android NDK not found (looked in ANDROID_NDK_HOME, ANDROID_NDK_ROOT, \$ANDROID_HOME/ndk/*/)" >&2
+  ls "${ANDROID_HOME:-/usr/local/lib/android/sdk}" 2>/dev/null || true
+  exit 1
+fi
+
+TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64"
+if [ ! -d "$TOOLCHAIN" ]; then
+  TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/darwin-x86_64"
+fi
+echo "Using NDK: $NDK_DIR"
+echo "Using toolchain: $TOOLCHAIN"
+
+# $1 = rust target, $2 = Android ABI dir, $3 = NDK clang wrapper name
+build_target() {
+  local target="$1" abi="$2" clang="$3"
+  local env_target="${target//-/_}"
+  local env_target_upper
+  env_target_upper="$(printf '%s' "$env_target" | tr '[:lower:]' '[:upper:]')"
+  echo "=== Building $target -> jniLibs/$abi ==="
+  # shellcheck disable=SC1003
+  env \
+    "CARGO_TARGET_${env_target_upper}_LINKER=$TOOLCHAIN/bin/$clang" \
+    "CC_${env_target}=$TOOLCHAIN/bin/$clang" \
+    "AR_${env_target}=$TOOLCHAIN/bin/llvm-ar" \
+    cargo build --release --target "$target" \
+      --manifest-path rust/komikku-downloader/Cargo.toml
+  mkdir -p "app/src/main/jniLibs/$abi"
+  cp "rust/komikku-downloader/target/$target/release/libkomikku_downloader.so" \
+    "app/src/main/jniLibs/$abi/libkomikku_downloader.so"
+}
+
+build_target aarch64-linux-android arm64-v8a aarch64-linux-android21-clang
+build_target armv7-linux-androideabi armeabi-v7a armv7a-linux-androideabi21-clang
+build_target i686-linux-android x86 i686-linux-android21-clang
+build_target x86_64-linux-android x86_64 x86_64-linux-android21-clang
+
+echo "=== Built native libraries ==="
+ls -lh app/src/main/jniLibs/*/libkomikku_downloader.so

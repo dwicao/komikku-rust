@@ -328,3 +328,11 @@
 -dontwarn org.ietf.jgss.Oid
 -dontwarn com.google.re2j.Matcher
 -dontwarn com.google.re2j.Pattern
+
+# KMK -->
+# The Rust download engine (rust/komikku-downloader) is reached through these
+# JNI methods; keep the bridge class intact so native lookup cannot break
+-keepclassmembers class eu.kanade.tachiyomi.data.download.RustDownloader {
+    <methods>;
+}
+# KMK <--
