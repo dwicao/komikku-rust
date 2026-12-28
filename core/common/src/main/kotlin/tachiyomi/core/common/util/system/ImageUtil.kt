@@ -391,12 +391,20 @@ object ImageUtil {
         var sourceWidth = 0
         var sourceHeight = 0
         val decoder = ImageDecoder.newInstance(imageSource.inputStream())
-        val image = decoder?.decode { imageDecoder, info, _ ->
-            sourceWidth = info.size.width
-            sourceHeight = info.size.height
-            sampleSize = maxOf(1, maxOf(sourceWidth, sourceHeight) / 512)
-            imageDecoder.setTargetSampleSize(sampleSize)
-        }
+        val image = decoder?.decode(
+            object : ImageDecoder.OnHeaderDecodedListener {
+                override fun onHeaderDecoded(
+                    imageDecoder: ImageDecoder,
+                    info: ImageDecoder.ImageInfo,
+                    source: ImageDecoder.SourceInfo,
+                ) {
+                    sourceWidth = info.size.width
+                    sourceHeight = info.size.height
+                    sampleSize = maxOf(1, maxOf(sourceWidth, sourceHeight) / 512)
+                    imageDecoder.setTargetSampleSize(sampleSize)
+                }
+            },
+        )
         decoder?.recycle()
         // KMK <--
 
