@@ -149,7 +149,7 @@ pub type CoreResult<T> = Result<T, CoreError>;
 // ---------------------------------------------------------------------------
 
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-static FOREGROUND_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static FOREGROUND_RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
 
 // ---------------------------------------------------------------------------
 // Background thread priority (Android)
@@ -227,17 +227,17 @@ pub fn shared_runtime() -> &'static tokio::runtime::Runtime {
 /// foreground, user-visible work (online reader page fetch), so visible
 /// pages never stall behind nice-10 bulk download jobs on big.LITTLE SoCs.
 pub fn foreground_runtime() -> &'static tokio::runtime::Runtime {
-    FOREGROUND_RUNTIME.get_or_init(|| {
-        match tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .max_blocking_threads(4)
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(_) => shared_runtime(),
-        }
-    })
+    FOREGROUND_RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .max_blocking_threads(4)
+                .enable_all()
+                .build()
+                .ok()
+        })
+        .as_ref()
+        .unwrap_or_else(shared_runtime)
 }
 
 /// Builds a fresh short-lived runtime with the same mobile-tuned worker
