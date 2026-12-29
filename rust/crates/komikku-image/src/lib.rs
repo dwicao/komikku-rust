@@ -67,7 +67,7 @@ fn contains(bytes: &[u8], needle: &[u8]) -> bool {
     bytes.windows(needle.len()).any(|w| w == needle)
 }
 
-fn probe_png(bytes: &[u8]) -> Option<ImageInfo> {
+fn probe_png(bytes: &[u8], require_terminator: bool) -> Option<ImageInfo> {
     // 8-byte signature, then IHDR: length(4) "IHDR"(4) width(4) height(4).
     let width = be_u32(bytes, 16)?;
     let height = be_u32(bytes, 20)?;
@@ -75,9 +75,10 @@ fn probe_png(bytes: &[u8]) -> Option<ImageInfo> {
         return None;
     }
     // APNG detection by walking chunk headers (length + type) up to the
-    // first IDAT. Use checked arithmetic (32-bit ABI safety) and bail with
-    // None when a chunk runs past the current probe window so probe_path
-    // grows the buffer instead of misclassifying APNGs as static.
+    // first IDAT. Use checked arithmetic (32-bit ABI safety). When called
+    // progressively from probe_path with a partial window, bail with None
+    // so the buffer grows past large iCCP/eXIf/tEXt chunks instead of
+    // misclassifying APNGs as static.
     let mut animated = false;
     let mut saw_terminator = false;
     let mut offset = 8usize;
@@ -96,7 +97,7 @@ fn probe_png(bytes: &[u8]) -> Option<ImageInfo> {
         let step = 12usize.checked_add(length)?;
         offset = offset.checked_add(step)?;
     }
-    if !saw_terminator && bytes.len() < PROBE_LIMIT {
+    if require_terminator && !saw_terminator && bytes.len() < PROBE_LIMIT {
         return None;
     }
     Some(ImageInfo {
@@ -232,11 +233,9 @@ fn probe_webp(bytes: &[u8]) -> Option<ImageInfo> {
     }
 }
 
-/// Probes an image from leading bytes only (header parsing; no pixel decode).
-/// Returns `None` for unrecognized or truncated input instead of guessing.
-pub fn probe_bytes(bytes: &[u8]) -> Option<ImageInfo> {
+fn probe_bytes_inner(bytes: &[u8], require_png_terminator: bool) -> Option<ImageInfo> {
     if bytes.len() >= 24 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
-        return probe_png(bytes);
+        return probe_png(bytes, require_png_terminator);
     }
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
         return probe_jpeg(bytes);
@@ -250,17 +249,22 @@ pub fn probe_bytes(bytes: &[u8]) -> Option<ImageInfo> {
     None
 }
 
+/// Probes an image from leading bytes only (header parsing; no pixel decode).
+/// Returns `None` for unrecognized or truncated input instead of guessing.
+pub fn probe_bytes(bytes: &[u8]) -> Option<ImageInfo> {
+    probe_bytes_inner(bytes, false)
+}
+
 /// Probes a file by reading only as much of its header as needed:
 /// starts at 4 KiB (enough for PNG/GIF/WebP headers and most JPEG SOF
 /// scans) and grows through 64 KiB / 256 KiB to the [PROBE_LIMIT] cap
 /// only while the probe keeps failing. The common case allocates 4 KiB
 /// instead of the old unconditional 1 MiB.
 pub fn probe_path(path: &Path) -> Option<ImageInfo> {
-
     let mut file = std::fs::File::open(path).ok()?;
     let mut header = vec![0u8; 4096];
     let mut read = file.read(&mut header).ok()?;
-    if let Some(info) = probe_bytes(&header[..read]) {
+    if let Some(info) = probe_bytes_inner(&header[..read], read == 4096) {
         return Some(info);
     }
     for cap in [64 * 1024usize, 256 * 1024, PROBE_LIMIT] {
@@ -273,11 +277,12 @@ pub fn probe_path(path: &Path) -> Option<ImageInfo> {
             Ok(n) => read += n,
             Err(_) => break,
         }
-        if let Some(info) = probe_bytes(&header[..read]) {
+        let require_term = cap < PROBE_LIMIT && read == cap;
+        if let Some(info) = probe_bytes_inner(&header[..read], require_term) {
             return Some(info);
         }
     }
-    None
+    probe_bytes(&header[..read])
 }
 
 // ---------------------------------------------------------------------------
