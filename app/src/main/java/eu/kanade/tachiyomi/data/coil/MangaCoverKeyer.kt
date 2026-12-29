@@ -8,16 +8,22 @@ import eu.kanade.tachiyomi.data.cache.CoverCache
 import tachiyomi.domain.manga.model.MangaCover
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
-import java.util.concurrent.ConcurrentHashMap
 import tachiyomi.domain.manga.model.Manga as DomainManga
 
 class MangaKeyer : Keyer<DomainManga> {
     override fun key(data: DomainManga, options: Options): String {
-        return if (data.hasCustomCover()) {
+        val base = if (data.hasCustomCover()) {
             "${data.id};${data.coverLastModified}"
         } else {
             "${data.thumbnailUrl};${data.coverLastModified}"
         }
+        // KMK -->
+        val requested = maxOf(
+            options.size.width.pxOrElse { Int.MAX_VALUE },
+            options.size.height.pxOrElse { Int.MAX_VALUE },
+        )
+        return if (requested in 1..1024) "$base;thumb" else base
+        // KMK <--
     }
 }
 
@@ -31,15 +37,23 @@ class MangaCoverKeyer(
     // bind is wasted work; a cover change bumps lastModified, which
     // is part of both the memo key and the cache key below.
     // KMK <--
-    private val customCoverMemo = ConcurrentHashMap<Long, Pair<Long, Boolean>>()
+    private val customCoverMemo = object : LinkedHashMap<Long, Pair<Long, Boolean>>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, Pair<Long, Boolean>>?): Boolean {
+            return size > 1024
+        }
+    }
 
     private fun hasCustomCover(mangaId: Long, lastModified: Long): Boolean {
-        val memo = customCoverMemo[mangaId]
-        if (memo != null && memo.first == lastModified) {
-            return memo.second
+        synchronized(customCoverMemo) {
+            val memo = customCoverMemo[mangaId]
+            if (memo != null && memo.first == lastModified) {
+                return memo.second
+            }
         }
         val exists = coverCache.getCustomCoverFile(mangaId).exists()
-        customCoverMemo[mangaId] = lastModified to exists
+        synchronized(customCoverMemo) {
+            customCoverMemo[mangaId] = lastModified to exists
+        }
         return exists
     }
 

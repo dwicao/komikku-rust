@@ -309,13 +309,12 @@ internal class HttpPageLoader(
     private fun tryLoadPageWithRust(page: ReaderPage, imageUrl: String): Boolean {
         val cacheFile = chapterCache.getImageFile(imageUrl)
         val parent = cacheFile.parentFile ?: return false
-        // Staging file only: Rust writes it via tmp+rename, we commit it
-        // into the DiskLruCache below, then delete it in `finally`.
-        // (It used to double as the conditional-request anchor; the
-        // shared ETag cache now gates validators on the committed copy
-        // instead, so keeping the staging file alive only leaked disk.)
-        val tmpFile = File(parent, "rustfetch-${imageUrl.hashCode()}.bin")
-        val etagCacheFile = File(parent, "rust_reader_etag.tsv")
+        val requestId = fetchRequestId(page)
+        // Unique staging file (no 32-bit hashCode collision across URLs).
+        val tmpFile = File(parent, "rustfetch-$requestId.bin")
+        // Share the downloader's canonical ETag cache path so both sides
+        // load/save the same file instead of forking two TSV caches.
+        val etagCacheFile = File(parent.parentFile ?: parent, "rust_etag_cache.tsv")
         return try {
             val headers = JSONArray()
             // Final per-page headers from the source's imageRequest()
@@ -347,7 +346,7 @@ internal class HttpPageLoader(
                 etagCachePath = etagCacheFile.absolutePath,
                 perHostLimit = readerThreads,
                 ratePerHostPerSec = 0.0,
-                requestId = fetchRequestId(page),
+                requestId = requestId,
             ) ?: return false
             if (result.optLong("bytes", 0) <= 0) return false
             chapterCache.putImageFileToCache(imageUrl, tmpFile)

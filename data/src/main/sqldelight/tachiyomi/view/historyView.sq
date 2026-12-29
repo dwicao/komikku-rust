@@ -103,118 +103,84 @@ ORDER BY readAt DESC;
 
 getLatestHistory:
 -- KMK -->
--- Was SELECT ... FROM historyView ORDER BY readAt DESC LIMIT 1, which
--- forced the view's whole-table chapters aggregation (subquery C) and
--- max_last_read join just to return one row. This computes the same
--- columns directly: latest history row first (LIMIT 1), then the four
--- counts for that manga only via scalar subqueries. Column names,
--- order and types match the previous view-based query exactly.
+-- Was SELECT ... FROM historyView ORDER BY readAt DESC LIMIT 1, then
+-- 4 separate correlated scalar subqueries. This fetches the latest
+-- history row first (LIMIT 1), then aggregates its manga's chapter
+-- counts in a single grouped LEFT JOIN. Column names, order and types
+-- match the previous query exactly.
 -- KMK <--
 SELECT
-id,
-mangaId,
-chapterId,
-title,
-thumbnailUrl,
-source,
-favorite,
-cover_last_modified,
-chapterNumber,
--- KMK -->
-read,
-lastPageRead,
-CASE
-    WHEN (chapterFlags & :bookmarkUnmask) != 0 THEN totalCount - bookmarkCount
-    WHEN (chapterFlags & :bookmarkMask) != 0 THEN bookmarkCount
-    ELSE totalCount
-END AS totalCount,
-CASE
-    WHEN (chapterFlags & :bookmarkUnmask) != 0 THEN readCount - bookmarkReadCount
-    WHEN (chapterFlags & :bookmarkMask) != 0 THEN bookmarkReadCount
-    ELSE readCount
-END AS readCount,
--- KMK <--
-readAt,
-readDuration
+    latest.id,
+    latest.mangaId,
+    latest.chapterId,
+    latest.title,
+    latest.thumbnailUrl,
+    latest.source,
+    latest.favorite,
+    latest.cover_last_modified,
+    latest.chapterNumber,
+    -- KMK -->
+    latest.read,
+    latest.lastPageRead,
+    CASE
+        WHEN (latest.chapterFlags & :bookmarkUnmask) != 0 THEN coalesce(counts.totalCount, 0) - coalesce(counts.bookmarkCount, 0)
+        WHEN (latest.chapterFlags & :bookmarkMask) != 0 THEN coalesce(counts.bookmarkCount, 0)
+        ELSE coalesce(counts.totalCount, 0)
+    END AS totalCount,
+    CASE
+        WHEN (latest.chapterFlags & :bookmarkUnmask) != 0 THEN coalesce(counts.readCount, 0) - coalesce(counts.bookmarkReadCount, 0)
+        WHEN (latest.chapterFlags & :bookmarkMask) != 0 THEN coalesce(counts.bookmarkReadCount, 0)
+        ELSE coalesce(counts.readCount, 0)
+    END AS readCount,
+    -- KMK <--
+    latest.readAt,
+    latest.readDuration
 FROM (
     SELECT
-        latest.id,
-        latest.mangaId,
-        latest.chapterId,
-        latest.title,
-        latest.thumbnailUrl,
-        latest.source,
-        latest.favorite,
-        latest.cover_last_modified,
-        latest.chapterNumber,
-        latest.read,
-        latest.lastPageRead,
-        latest.chapterFlags,
-        latest.readAt,
-        latest.readDuration,
-        -- KMK -->
-        coalesce((
-            SELECT count(*)
-            FROM chapters
-            LEFT JOIN excluded_scanlators
-            ON chapters.manga_id = excluded_scanlators.manga_id
-            AND chapters.scanlator = excluded_scanlators.scanlator
-            WHERE chapters.manga_id = latest.mangaId
-            AND excluded_scanlators.scanlator IS NULL
-        ), 0) AS totalCount,
-        coalesce((
-            SELECT sum(read)
-            FROM chapters
-            LEFT JOIN excluded_scanlators
-            ON chapters.manga_id = excluded_scanlators.manga_id
-            AND chapters.scanlator = excluded_scanlators.scanlator
-            WHERE chapters.manga_id = latest.mangaId
-            AND excluded_scanlators.scanlator IS NULL
-        ), 0) AS readCount,
-        coalesce((
-            SELECT sum(bookmark)
-            FROM chapters
-            LEFT JOIN excluded_scanlators
-            ON chapters.manga_id = excluded_scanlators.manga_id
-            AND chapters.scanlator = excluded_scanlators.scanlator
-            WHERE chapters.manga_id = latest.mangaId
-            AND excluded_scanlators.scanlator IS NULL
-        ), 0) AS bookmarkCount,
-        coalesce((
-            SELECT sum(CASE WHEN bookmark = 1 AND read = 1 THEN 1 ELSE 0 END)
-            FROM chapters
-            LEFT JOIN excluded_scanlators
-            ON chapters.manga_id = excluded_scanlators.manga_id
-            AND chapters.scanlator = excluded_scanlators.scanlator
-            WHERE chapters.manga_id = latest.mangaId
-            AND excluded_scanlators.scanlator IS NULL
-        ), 0) AS bookmarkReadCount
-        -- KMK <--
-    FROM (
-        SELECT
-            history._id AS id,
-            mangas._id AS mangaId,
-            chapters._id AS chapterId,
-            mangas.title,
-            mangas.thumbnail_url AS thumbnailUrl,
-            mangas.source,
-            mangas.favorite,
-            mangas.cover_last_modified,
-            chapters.chapter_number AS chapterNumber,
-            mangas.chapter_flags AS chapterFlags,
-            chapters.read AS read,
-            chapters.last_page_read AS lastPageRead,
-            history.last_read AS readAt,
-            history.time_read AS readDuration
-        FROM mangas
-        JOIN chapters
-        ON mangas._id = chapters.manga_id
+        history._id AS id,
+        mangas._id AS mangaId,
+        chapters._id AS chapterId,
+        mangas.title,
+        mangas.thumbnail_url AS thumbnailUrl,
+        mangas.source,
+        mangas.favorite,
+        mangas.cover_last_modified,
+        chapters.chapter_number AS chapterNumber,
+        mangas.chapter_flags AS chapterFlags,
+        chapters.read AS read,
+        chapters.last_page_read AS lastPageRead,
+        history.last_read AS readAt,
+        history.time_read AS readDuration
+    FROM mangas
+    JOIN chapters
+    ON mangas._id = chapters.manga_id
+    JOIN history
+    ON chapters._id = history.chapter_id
+    WHERE history.last_read > 0
+    ORDER BY history.last_read DESC
+    LIMIT 1
+) AS latest
+LEFT JOIN (
+    SELECT
+        chapters.manga_id AS mangaId,
+        count(*) AS totalCount,
+        sum(read) AS readCount,
+        sum(bookmark) AS bookmarkCount,
+        sum(CASE WHEN bookmark = 1 AND read = 1 THEN 1 ELSE 0 END) AS bookmarkReadCount
+    FROM chapters
+    LEFT JOIN excluded_scanlators
+    ON chapters.manga_id = excluded_scanlators.manga_id
+    AND chapters.scanlator = excluded_scanlators.scanlator
+    WHERE excluded_scanlators.scanlator IS NULL
+    AND chapters.manga_id = (
+        SELECT chapters.manga_id
+        FROM chapters
         JOIN history
         ON chapters._id = history.chapter_id
         WHERE history.last_read > 0
         ORDER BY history.last_read DESC
         LIMIT 1
-    ) AS latest
-)
-ORDER BY readAt DESC
-LIMIT 1;
+    )
+    GROUP BY chapters.manga_id
+) AS counts
+ON counts.mangaId = latest.mangaId;

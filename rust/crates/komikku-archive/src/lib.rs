@@ -235,8 +235,12 @@ pub fn write_cbz_from_dir(
 }
 
 fn sibling_tmp(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
     let mut text = path.as_os_str().to_os_string();
-    text.push(".tmp");
+    text.push(format!(".tmp.{pid}.{seq}"));
     PathBuf::from(text)
 }
 
@@ -290,9 +294,10 @@ fn write_archive_body(
         if size > u32::MAX as u64 {
             return Err(ArchiveError::TooLarge("entry size"));
         }
+        let final_crc = crc.finalize();
         let mut descriptor = Vec::with_capacity(16);
         push_u32(&mut descriptor, DATA_DESCRIPTOR_SIG);
-        push_u32(&mut descriptor, crc.finalize());
+        push_u32(&mut descriptor, final_crc);
         push_u32(&mut descriptor, size as u32);
         push_u32(&mut descriptor, size as u32);
         writer.write_all(&descriptor)?;
@@ -300,7 +305,7 @@ fn write_archive_body(
         source_bytes += size;
         records.push(CentralRecord {
             name: name_bytes.to_vec(),
-            crc: crc.finalize(),
+            crc: final_crc,
             size: size as u32,
             local_offset,
         });
@@ -425,11 +430,12 @@ pub fn list_cbz(path: &Path) -> ArchiveResult<Vec<ArchiveEntryInfo>> {
     }
     let eocd = eocd_offset.ok_or_else(|| ArchiveError::InvalidZip("no end of central directory".to_string()))?;
     let total = read_u16(&tail, eocd + 10)? as usize;
-    if total == 0xFFFF {
+    let central_size_u32 = read_u32(&tail, eocd + 12)?;
+    let central_offset = read_u32(&tail, eocd + 16)?;
+    if total == 0xFFFF || central_size_u32 == 0xFFFF_FFFF || central_offset == 0xFFFF_FFFF {
         return Err(ArchiveError::InvalidZip("ZIP64 archives are not supported".to_string()));
     }
-    let central_size = read_u32(&tail, eocd + 12)? as u64;
-    let central_offset = read_u32(&tail, eocd + 16)?;
+    let central_size = central_size_u32 as u64;
     if central_offset as u64 + central_size > file_len {
         return Err(ArchiveError::InvalidZip("central directory out of bounds".to_string()));
     }
@@ -956,16 +962,17 @@ fn write_store_items(
         if size > u32::MAX as u64 {
             return Err(ArchiveError::TooLarge("entry size"));
         }
+        let final_crc = crc.finalize();
         let mut descriptor = Vec::with_capacity(16);
         push_u32(&mut descriptor, DATA_DESCRIPTOR_SIG);
-        push_u32(&mut descriptor, crc.finalize());
+        push_u32(&mut descriptor, final_crc);
         push_u32(&mut descriptor, size as u32);
         push_u32(&mut descriptor, size as u32);
         writer.write_all(&descriptor)?;
         source_bytes += size;
         records.push(CentralRecord {
             name: name_bytes.to_vec(),
-            crc: crc.finalize(),
+            crc: final_crc,
             size: size as u32,
             local_offset,
         });
@@ -1001,10 +1008,22 @@ fn write_store_items(
 }
 
 fn with_extension(name: &str, ext: &str) -> String {
-    match name.rfind('.') {
-        Some(pos) if !name[..pos].ends_with('/') => format!("{}.{}", &name[..pos], ext),
+    let last_slash = name.rfind('/').map(|i| i + 1).unwrap_or(0);
+    match name[last_slash..].rfind('.') {
+        Some(rel) if rel > 0 => format!("{}.{}", &name[..last_slash + rel], ext),
         _ => format!("{name}.{ext}"),
     }
+}
+
+fn should_skip_optimize_by_name(name: &str, options: &OptimizeOptions) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".xml") || lower.ends_with(".txt") || lower.ends_with(".json") {
+        return true;
+    }
+    if !options.crop_margins && (lower.ends_with(".jpg") || lower.ends_with(".jpeg")) {
+        return true;
+    }
+    false
 }
 
 /// Reads one entry's decompressed bytes, refusing to allocate beyond
@@ -1079,7 +1098,9 @@ pub fn optimize_cbz(
         }
         let mut final_name = entry.name.clone();
         let mut source: Option<EntrySource> = None;
-        if u64::from(entry.uncompressed_size) <= OPTIMIZE_MAX_ENTRY_BYTES {
+        if !should_skip_optimize_by_name(&entry.name, options)
+            && u64::from(entry.uncompressed_size) <= OPTIMIZE_MAX_ENTRY_BYTES
+        {
             if let Ok(Some(raw)) = read_entry_bytes_bounded(path, entry, OPTIMIZE_MAX_ENTRY_BYTES) {
                 if let Some(optimized) = komikku_image::process_image_bytes(&raw, &process_options) {
                     if let Some(info) = komikku_image::probe_bytes(&optimized) {
@@ -1127,8 +1148,13 @@ pub fn optimize_cbz(
             loop {
                 let candidate = {
                     let mut candidate = name.clone();
-                    if let Some(pos) = candidate.rfind('.') {
-                        candidate.insert_str(pos, &format!("-opt{suffix}"));
+                    let last_slash = candidate.rfind('/').map(|i| i + 1).unwrap_or(0);
+                    if let Some(rel) = candidate[last_slash..].rfind('.') {
+                        if rel > 0 {
+                            candidate.insert_str(last_slash + rel, &format!("-opt{suffix}"));
+                        } else {
+                            candidate.push_str(&format!("-opt{suffix}"));
+                        }
                     } else {
                         candidate.push_str(&format!("-opt{suffix}"));
                     }
@@ -1233,12 +1259,17 @@ pub fn read_comic_info(path: &Path) -> ArchiveResult<Option<ComicInfoParts>> {
     let Some(entry) = entries.iter().find(|e| e.name.eq_ignore_ascii_case("ComicInfo.xml")) else {
         return Ok(None);
     };
-    if entry.uncompressed_size > 1024 * 1024 {
+    const MAX_XML: u64 = 1024 * 1024;
+    if u64::from(entry.uncompressed_size) > MAX_XML {
         return Err(ArchiveError::InvalidZip("ComicInfo.xml too large".to_string()));
     }
-    let mut reader = open_entry_reader(path, entry)?;
-    let mut bytes = Vec::with_capacity(entry.uncompressed_size as usize);
-    reader.read_to_end(&mut bytes)?;
+    let reader = open_entry_reader(path, entry)?;
+    let mut limited = reader.take(MAX_XML + 1);
+    let mut bytes = Vec::with_capacity((entry.uncompressed_size as usize).min(MAX_XML as usize));
+    limited.read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_XML {
+        return Err(ArchiveError::InvalidZip("ComicInfo.xml too large".to_string()));
+    }
     Ok(Some(parse_comic_info(&String::from_utf8_lossy(&bytes))))
 }
 

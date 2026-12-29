@@ -106,6 +106,9 @@ class CoverCache(private val context: Context) {
      */
     fun deleteCustomCover(mangaId: Long?): Boolean {
         return getCustomCoverFile(mangaId).let {
+            // KMK -->
+            File(it.path + RUST_THUMB_SUFFIX).delete()
+            // KMK <--
             it.exists() && it.delete()
         }
     }

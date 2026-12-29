@@ -36,8 +36,8 @@ CREATE TABLE mangas(
 
 CREATE INDEX library_favorite_index ON mangas(favorite) WHERE favorite = 1;
 CREATE INDEX mangas_url_index ON mangas(url);
-CREATE INDEX idx_mangas_source ON mangas(source);
 -- KMK -->
+-- idx_mangas_source dropped: left-prefix-covered by idx_mangas_source_url below. See migrations/52.sqm.
 CREATE INDEX idx_mangas_source_url ON mangas(source, url);
 CREATE INDEX idx_mangas_favorite_modified_at ON mangas(favorite_modified_at) WHERE favorite_modified_at IS NOT NULL;
 CREATE INDEX idx_mangas_is_syncing ON mangas(is_syncing) WHERE is_syncing = 1;
@@ -73,6 +73,11 @@ END;
 CREATE TRIGGER update_last_modified_at_mangas
 AFTER UPDATE ON mangas
 FOR EACH ROW
+-- KMK -->
+WHEN old.last_modified_at = new.last_modified_at
+    AND old.version = new.version
+    AND old.favorite_modified_at IS new.favorite_modified_at
+-- KMK <--
 BEGIN
   UPDATE mangas
   SET last_modified_at = strftime('%s', 'now')
@@ -84,7 +89,9 @@ BEGIN
     UPDATE mangas SET version = version + 1
     WHERE _id = new._id AND new.is_syncing = 0 AND (
         new.url != old.url OR
-        new.description != old.description OR
+        -- KMK -->
+        new.description IS NOT old.description OR
+        -- KMK <--
         new.favorite != old.favorite
     );
 END;
@@ -315,7 +322,8 @@ getIdsOfFavoriteMangaWithMetadata:
 SELECT mangas._id FROM mangas
 INNER JOIN search_metadata
     ON mangas._id = search_metadata.manga_id
-WHERE mangas.favorite = 1;
+WHERE mangas.favorite = 1
+ORDER BY mangas._id;
 
 getBySource:
 SELECT * FROM mangas WHERE source = :sourceId;

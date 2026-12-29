@@ -6,6 +6,7 @@ import kotlinx.serialization.json.Json
 import tachiyomi.domain.manga.model.CustomMangaInfo
 import tachiyomi.domain.manga.repository.CustomMangaRepository
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 class CustomMangaRepositoryImpl(context: Context) : CustomMangaRepository {
     private val editJson = File(context.getExternalFilesDir(null), "edits.json")
@@ -15,7 +16,7 @@ class CustomMangaRepositoryImpl(context: Context) : CustomMangaRepository {
     override fun get(mangaId: Long) = customMangaMap[mangaId]
 
     private fun fetchCustomData(): MutableMap<Long, CustomMangaInfo> {
-        if (!editJson.exists() || !editJson.isFile) return mutableMapOf()
+        if (!editJson.exists() || !editJson.isFile) return ConcurrentHashMap()
 
         val json = try {
             Json.decodeFromString<MangaList>(
@@ -23,16 +24,17 @@ class CustomMangaRepositoryImpl(context: Context) : CustomMangaRepository {
             )
         } catch (e: Exception) {
             null
-        } ?: return mutableMapOf()
+        } ?: return ConcurrentHashMap()
 
-        val mangasJson = json.mangas ?: return mutableMapOf()
-        return mangasJson
-            .mapNotNull { mangaJson ->
-                val id = mangaJson.id ?: return@mapNotNull null
-                id to mangaJson.toManga()
-            }
-            .toMap()
-            .toMutableMap()
+        val mangasJson = json.mangas ?: return ConcurrentHashMap()
+        return ConcurrentHashMap(
+            mangasJson
+                .mapNotNull { mangaJson ->
+                    val id = mangaJson.id ?: return@mapNotNull null
+                    id to mangaJson.toManga()
+                }
+                .toMap(),
+        )
     }
 
     override fun set(mangaInfo: CustomMangaInfo) {

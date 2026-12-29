@@ -75,21 +75,29 @@ fn probe_png(bytes: &[u8]) -> Option<ImageInfo> {
         return None;
     }
     // APNG detection by walking chunk headers (length + type) up to the
-    // first IDAT. A raw scan for b"acTL" would false-positive on those
-    // bytes appearing inside compressed pixel data (IDAT contents).
+    // first IDAT. Use checked arithmetic (32-bit ABI safety) and bail with
+    // None when a chunk runs past the current probe window so probe_path
+    // grows the buffer instead of misclassifying APNGs as static.
     let mut animated = false;
+    let mut saw_terminator = false;
     let mut offset = 8usize;
     while offset + 8 <= bytes.len() {
         let length = be_u32(bytes, offset)? as usize;
         let chunk_type = &bytes[offset + 4..offset + 8];
         if chunk_type == b"acTL" {
             animated = true;
+            saw_terminator = true;
             break;
         }
         if chunk_type == b"IDAT" || chunk_type == b"IEND" {
+            saw_terminator = true;
             break;
         }
-        offset += 12 + length;
+        let step = 12usize.checked_add(length)?;
+        offset = offset.checked_add(step)?;
+    }
+    if !saw_terminator && bytes.len() < PROBE_LIMIT {
+        return None;
     }
     Some(ImageInfo {
         format: "png",
@@ -323,9 +331,6 @@ pub fn plan_split(info: &ImageInfo, optimal_height: u32) -> SplitPlan {
         if index == part_count - 1 {
             height = info.height - top_offset;
         }
-        if !parts.is_empty() && top_offset >= info.height {
-            break;
-        }
         parts.push(SplitPart {
             index,
             top_offset,
@@ -344,11 +349,34 @@ pub const DEFAULT_OPTIMAL_PART_HEIGHT: u32 = 2000;
 // Crop / double-page / thumbnail planning
 // ---------------------------------------------------------------------------
 
+/// Samples the 4 corners and picks the majority/first corner color so a
+/// single noisy corner pixel does not disable margin cropping.
+fn corner_background_rgb(rgba: &[u8], width: u32, height: u32) -> (u8, u8, u8) {
+    let at = |x: u32, y: u32| -> (u8, u8, u8) {
+        let i = (y as usize * width as usize + x as usize) * 4;
+        (rgba[i], rgba[i + 1], rgba[i + 2])
+    };
+    let c = [
+        at(0, 0),
+        at(width - 1, 0),
+        at(0, height - 1),
+        at(width - 1, height - 1),
+    ];
+    let close = |a: (u8, u8, u8), b: (u8, u8, u8)| {
+        a.0.abs_diff(b.0) <= 4 && a.1.abs_diff(b.1) <= 4 && a.2.abs_diff(b.2) <= 4
+    };
+    for &cand in &c {
+        if c.iter().filter(|&&other| close(cand, other)).count() >= 2 {
+            return cand;
+        }
+    }
+    c[0]
+}
+
 /// Bounding box `(x, y, width, height)` of pixels that differ from the
 /// corner (background) color by more than `threshold` in any RGB channel,
-/// for tightly-packed RGBA8 data. Returns `None` when the buffer size does
-/// not match `width*height*4`, dimensions are zero, or the image is one
-/// uniform color (nothing to crop).
+/// for tightly-packed RGBA8 data. Scans inward from the 4 edges so pages
+/// with small margins exit immediately without scanning interior pixels.
 pub fn find_crop_rect(
     rgba: &[u8],
     width: u32,
@@ -362,31 +390,75 @@ pub fn find_crop_rect(
     if rgba.len() != expected {
         return None;
     }
-    let (bg_r, bg_g, bg_b) = (rgba[0], rgba[1], rgba[2]);
+    let (bg_r, bg_g, bg_b) = corner_background_rgb(rgba, width, height);
+    let w = width as usize;
+    let h = height as usize;
+    let row_stride = w * 4;
     let differs = |pixel: &[u8]| -> bool {
         pixel[0].abs_diff(bg_r) > threshold
             || pixel[1].abs_diff(bg_g) > threshold
             || pixel[2].abs_diff(bg_b) > threshold
     };
-    let (mut min_x, mut min_y) = (width, height);
-    let (mut max_x, mut max_y) = (0u32, 0u32);
-    let mut found = false;
-    for y in 0..height {
-        for x in 0..width {
-            let start = ((y * width + x) * 4) as usize;
-            if differs(&rgba[start..start + 4]) {
-                found = true;
-                min_x = min_x.min(x);
-                min_y = min_y.min(y);
-                max_x = max_x.max(x);
-                max_y = max_y.max(y);
+
+    let mut min_y = 0usize;
+    'top: while min_y < h {
+        let row = &rgba[min_y * row_stride..(min_y + 1) * row_stride];
+        for px in row.chunks_exact(4) {
+            if differs(px) {
+                break 'top;
             }
         }
+        min_y += 1;
     }
-    if !found {
+    if min_y == h {
         return None;
     }
-    Some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
+
+    let mut max_y = h - 1;
+    'bottom: while max_y > min_y {
+        let row = &rgba[max_y * row_stride..(max_y + 1) * row_stride];
+        for px in row.chunks_exact(4) {
+            if differs(px) {
+                break 'bottom;
+            }
+        }
+        max_y -= 1;
+    }
+
+    let mut min_x = w;
+    for y in min_y..=max_y {
+        let row = &rgba[y * row_stride..(y + 1) * row_stride];
+        for x in 0..min_x {
+            if differs(&row[x * 4..x * 4 + 4]) {
+                min_x = x;
+                break;
+            }
+        }
+        if min_x == 0 {
+            break;
+        }
+    }
+
+    let mut max_x = min_x;
+    for y in min_y..=max_y {
+        let row = &rgba[y * row_stride..(y + 1) * row_stride];
+        for x in (max_x + 1..w).rev() {
+            if differs(&row[x * 4..x * 4 + 4]) {
+                max_x = x;
+                break;
+            }
+        }
+        if max_x == w - 1 {
+            break;
+        }
+    }
+
+    Some((
+        min_x as u32,
+        min_y as u32,
+        (max_x - min_x + 1) as u32,
+        (max_y - min_y + 1) as u32,
+    ))
 }
 
 /// Heuristic double-page spread detection: noticeably wider than tall.
@@ -587,6 +659,16 @@ pub struct ThumbReport {
 /// (never upscaled), JPEG q85 encode. Returns `Err` with a short reason
 /// for animated/oversized/undecodable sources so Kotlin can fall back to
 /// its normal cover loading untouched.
+fn unique_tmp_path(dst: &Path) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut text = dst.as_os_str().to_os_string();
+    text.push(format!(".tmp.{pid}.{seq}"));
+    std::path::PathBuf::from(text)
+}
+
 pub fn make_thumbnail_from_file(
     src: &Path,
     dst: &Path,
@@ -603,25 +685,36 @@ pub fn make_thumbnail_from_file(
         return Err("degenerate thumbnail bounds".to_string());
     }
     let thumb = img.thumbnail(target_w, target_h);
-    let rgb = thumb.to_rgb8();
     let mut out = Vec::new();
     let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
-    encoder
-        .write_image(
-            rgb.as_raw(),
-            rgb.width(),
-            rgb.height(),
-            image::ExtendedColorType::Rgb8,
-        )
-        .map_err(|e| format!("encode: {e}"))?;
+    match &thumb {
+        image::DynamicImage::ImageRgb8(rgb) => encoder
+            .write_image(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .map_err(|e| format!("encode: {e}"))?,
+        _ => {
+            let rgb = thumb.to_rgb8();
+            encoder
+                .write_image(
+                    rgb.as_raw(),
+                    rgb.width(),
+                    rgb.height(),
+                    image::ExtendedColorType::Rgb8,
+                )
+                .map_err(|e| format!("encode: {e}"))?;
+        }
+    }
 
-    let tmp_path = {
-        let mut text = dst.as_os_str().to_os_string();
-        text.push(".tmp");
-        std::path::PathBuf::from(text)
-    };
+    let tmp_path = unique_tmp_path(dst);
     std::fs::write(&tmp_path, &out).map_err(|e| format!("write: {e}"))?;
-    std::fs::rename(&tmp_path, dst).map_err(|e| format!("rename: {e}"))?;
+    if let Err(e) = std::fs::rename(&tmp_path, dst) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("rename: {e}"));
+    }
     Ok(ThumbReport {
         width: thumb.width(),
         height: thumb.height(),

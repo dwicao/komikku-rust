@@ -46,17 +46,24 @@ build_target() {
   local env_target_upper
   env_target_upper="$(printf '%s' "$env_target" | tr '[:lower:]' '[:upper:]')"
   echo "=== Building $target -> jniLibs/$abi ==="
+  # Enforce 16 KB ELF LOAD alignment for Android 15/16 devices.
+  local rustflags="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384"
   # shellcheck disable=SC1003,SC2086
   env \
     "CARGO_TARGET_${env_target_upper}_LINKER=$TOOLCHAIN/bin/$clang" \
     "CC_${env_target}=$TOOLCHAIN/bin/$clang" \
     "AR_${env_target}=$TOOLCHAIN/bin/llvm-ar" \
+    "RUSTFLAGS=$rustflags" \
     cargo build --release $LOCKED_FLAG --target "$target" \
       --manifest-path rust/crates/komikku-downloader/Cargo.toml
   mkdir -p "app/src/main/jniLibs/$abi"
   # Workspace builds put artifacts in the workspace target dir (rust/target).
   cp "rust/target/$target/release/libkomikku_downloader.so" \
     "app/src/main/jniLibs/$abi/libkomikku_downloader.so"
+  if [ -x "$TOOLCHAIN/bin/llvm-readelf" ]; then
+    echo "--- ELF LOAD alignment ($abi) ---"
+    "$TOOLCHAIN/bin/llvm-readelf" -l "app/src/main/jniLibs/$abi/libkomikku_downloader.so" | grep -E "LOAD|Align" || true
+  fi
 }
 
 # KMK -->

@@ -95,9 +95,22 @@ class AppModule(val app: Application) : InjektModule {
                     // KMK -->
                     connectionFactory = if (encryptDatabase) {
                         // SQLCipher uses a single connection, so threads wait on it instead of hitting SQLITE_BUSY
-                        DefaultAndroidxSqliteConnectionFactory(
+                        val innerFactory = DefaultAndroidxSqliteConnectionFactory(
                             SQLCipherDriver(CbzCrypto.getDecryptedPasswordSql(), null, null),
                         )
+                        object : AndroidxSqliteConnectionFactory {
+                            override val driver: SQLiteDriver = innerFactory.driver
+
+                            override fun createConnection(name: String): SQLiteConnection {
+                                return innerFactory.createConnection(name).apply {
+                                    execSQL("PRAGMA busy_timeout = 3000")
+                                    execSQL("PRAGMA journal_mode = WAL")
+                                    execSQL("PRAGMA synchronous = NORMAL")
+                                    execSQL("PRAGMA temp_store = MEMORY")
+                                    execSQL("PRAGMA cache_size = -16000")
+                                }
+                            }
+                        }
                     } else {
                         object : AndroidxSqliteConnectionFactory {
                             override val driver: SQLiteDriver = BundledSQLiteDriver()
@@ -133,7 +146,7 @@ class AppModule(val app: Application) : InjektModule {
                         isForeignKeyConstraintsEnabled = true,
                         // KMK -->
                         // Prevent crash when using Database Inspector
-                        cacheSize = if (isDebugBuildType) 0 else 25,
+                        cacheSize = if (isDebugBuildType) 0 else 64,
                         // KMK <--
                     ),
                 )

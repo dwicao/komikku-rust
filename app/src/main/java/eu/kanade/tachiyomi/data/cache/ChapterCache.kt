@@ -47,16 +47,19 @@ class ChapterCache(
     // KMK <--
 
     /** Cache class used for cache management.  */
+    @Volatile
     private var diskCache = setupDiskCache(readerPreferences.cacheSize.get().toLong())
 
     init {
         readerPreferences.cacheSize.changes()
             .drop(1)
             .onEach {
-                // Save old cache for destruction later
-                val oldCache = diskCache
-                diskCache = setupDiskCache(it.toLong())
-                oldCache.close()
+                synchronized(this) {
+                    // Save old cache for destruction later
+                    val oldCache = diskCache
+                    diskCache = setupDiskCache(it.toLong())
+                    oldCache.close()
+                }
             }
             .launchIn(scope)
     }

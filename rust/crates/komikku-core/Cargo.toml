@@ -7,7 +7,6 @@ license = "Apache-2.0"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "io-util", "sync"] }
-thiserror = "2"
 log = "0.4"
 # Android-only: background thread priority (setpriority) for runtime workers.
 [target.'cfg(target_os = "android")'.dependencies]

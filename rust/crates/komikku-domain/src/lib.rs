@@ -144,6 +144,65 @@ fn chapter_number_from_captures(captures: &regex::Captures<'_>) -> f64 {
 /// * with several numbers present, volume/version tags are stripped first
 ///   and a `ch.`-prefixed number wins over a bare one,
 /// * nothing parseable yields `known.unwrap_or(-1.0)`.
+/// Fast-path version of [parse_chapter_number] accepting an already
+/// lower-cased `manga_title_lower`, avoiding repeated title lowercasing
+/// and `captures_iter().collect::<Vec<_>>()` allocations in batch syncs.
+pub fn parse_chapter_number_with_lower_title(
+    manga_title_lower: &str,
+    chapter_name: &str,
+    chapter_number: Option<f64>,
+) -> f64 {
+    if let Some(known) = chapter_number {
+        if known == -2.0 || known > -1.0 {
+            return known;
+        }
+    }
+
+    let name_lower = if chapter_name.is_ascii() {
+        chapter_name.to_ascii_lowercase()
+    } else {
+        chapter_name.to_lowercase()
+    };
+    let without_title = if !manga_title_lower.is_empty() && name_lower.contains(manga_title_lower) {
+        name_lower.replace(manga_title_lower, "")
+    } else {
+        name_lower
+    };
+    let trimmed = without_title.trim();
+    let punctuated = if trimmed.contains([',', '-']) {
+        let mut s = String::with_capacity(trimmed.len());
+        for ch in trimmed.chars() {
+            s.push(if ch == ',' || ch == '-' { '.' } else { ch });
+        }
+        std::borrow::Cow::Owned(s)
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
+    let cleaned = if punctuated.contains("extra")
+        || punctuated.contains("special")
+        || punctuated.contains("omake")
+    {
+        std::borrow::Cow::Owned(remove_unwanted_whitespace(&punctuated))
+    } else {
+        punctuated
+    };
+
+    let mut iter = number_regex().captures_iter(&cleaned);
+    let Some(first) = iter.next() else {
+        return chapter_number.unwrap_or(-1.0);
+    };
+    if iter.next().is_some() {
+        let name = unwanted_regex().replace_all(&cleaned, "");
+        if let Some(captures) = basic_regex().captures(&name) {
+            return chapter_number_from_captures(&captures);
+        }
+        if let Some(captures) = number_regex().captures(&name) {
+            return chapter_number_from_captures(&captures);
+        }
+    }
+    chapter_number_from_captures(&first)
+}
+
 pub fn parse_chapter_number(
     manga_title: &str,
     chapter_name: &str,
@@ -154,29 +213,12 @@ pub fn parse_chapter_number(
             return known;
         }
     }
-
-    let cleaned = chapter_name
-        .to_lowercase()
-        .replace(&manga_title.to_lowercase(), "")
-        .trim()
-        .replace(',', ".")
-        .replace('-', ".");
-    let cleaned = remove_unwanted_whitespace(&cleaned);
-
-    let matches: Vec<regex::Captures<'_>> = number_regex().captures_iter(&cleaned).collect();
-    if matches.is_empty() {
-        return chapter_number.unwrap_or(-1.0);
-    }
-    if matches.len() > 1 {
-        let name = unwanted_regex().replace_all(&cleaned, "");
-        if let Some(captures) = basic_regex().captures(&name) {
-            return chapter_number_from_captures(&captures);
-        }
-        if let Some(captures) = number_regex().captures(&name) {
-            return chapter_number_from_captures(&captures);
-        }
-    }
-    chapter_number_from_captures(&matches[0])
+    let title_lower = if manga_title.is_ascii() {
+        manga_title.to_ascii_lowercase()
+    } else {
+        manga_title.to_lowercase()
+    };
+    parse_chapter_number_with_lower_title(&title_lower, chapter_name, chapter_number)
 }
 
 /// Natural (chunk-wise) ordering: runs of ASCII digits compare by numeric
@@ -227,6 +269,23 @@ fn trim_ascii_zeros(digits: &[u8]) -> &[u8] {
 /// replaced by spaces, whitespace collapsed. Handles EN/ID/Romaji titles the
 /// same way on both sides of a comparison.
 pub fn normalize_title(title: &str) -> String {
+    if title.is_ascii() {
+        let mut out = String::with_capacity(title.len());
+        let mut last_was_space = true;
+        for &b in title.as_bytes() {
+            if b.is_ascii_alphanumeric() {
+                out.push(b.to_ascii_lowercase() as char);
+                last_was_space = false;
+            } else if !last_was_space {
+                out.push(' ');
+                last_was_space = true;
+            }
+        }
+        if out.ends_with(' ') {
+            out.pop();
+        }
+        return out;
+    }
     let mut out = String::with_capacity(title.len());
     let mut last_was_space = true;
     for ch in title.chars() {
@@ -265,22 +324,58 @@ pub fn fuzzy_score_normalized(query: &str, target: &str) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
     }
-    let target_chars: Vec<char> = target.chars().collect();
-    let mut score: i32 = 0;
+    // Zero-allocation ASCII fast path (covers most titles/romaji queries).
+    if query.is_ascii() && target.is_ascii() {
+        let tb = target.as_bytes();
+        let mut score: i32 = 0;
+        let mut position = 0usize;
+        let mut previous_hit: Option<usize> = None;
+        for &wanted in query.as_bytes() {
+            if wanted == b' ' {
+                continue;
+            }
+            let mut found = None;
+            while position < tb.len() {
+                let ch = tb[position];
+                position += 1;
+                if ch == wanted {
+                    found = Some(position - 1);
+                    break;
+                }
+            }
+            let hit = found?;
+            let at_boundary = hit == 0 || tb[hit - 1] == b' ';
+            score += if at_boundary { 8 } else { 4 };
+            if let Some(previous) = previous_hit {
+                let gap = (hit - previous - 1) as i32;
+                score -= gap.min(16);
+                if gap == 0 {
+                    score += 4;
+                }
+            }
+            previous_hit = Some(hit);
+        }
+        return Some(score);
+    }
+    // Zero-allocation Unicode streaming path (tracks char index + prev char).
+    let mut target_iter = target.chars();
     let mut position = 0usize;
+    let mut prev_ch: Option<char> = None;
+    let mut score: i32 = 0;
     let mut previous_hit: Option<usize> = None;
     for wanted in query.chars().filter(|c| *c != ' ') {
         let mut found = None;
-        while position < target_chars.len() {
-            let ch = target_chars[position];
+        for ch in target_iter.by_ref() {
+            let hit_idx = position;
+            let at_boundary = hit_idx == 0 || prev_ch == Some(' ');
             position += 1;
+            prev_ch = Some(ch);
             if ch == wanted {
-                found = Some(position - 1);
+                found = Some((hit_idx, at_boundary));
                 break;
             }
         }
-        let hit = found?;
-        let at_boundary = hit == 0 || target_chars[hit - 1] == ' ';
+        let (hit, at_boundary) = found?;
         score += if at_boundary { 8 } else { 4 };
         if let Some(previous) = previous_hit {
             let gap = (hit - previous - 1) as i32;

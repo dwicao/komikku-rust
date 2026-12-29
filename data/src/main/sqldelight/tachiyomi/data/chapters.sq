@@ -42,6 +42,10 @@ CREATE INDEX idx_chapters_is_syncing ON chapters(is_syncing) WHERE is_syncing = 
 CREATE TRIGGER update_last_modified_at_chapters
 AFTER UPDATE ON chapters
 FOR EACH ROW
+-- KMK -->
+WHEN old.last_modified_at = new.last_modified_at
+    AND old.version = new.version
+-- KMK <--
 BEGIN
   UPDATE chapters
   SET last_modified_at = strftime('%s', 'now')

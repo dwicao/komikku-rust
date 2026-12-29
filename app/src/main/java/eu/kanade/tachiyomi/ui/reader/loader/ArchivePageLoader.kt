@@ -204,6 +204,10 @@ internal class ArchivePageLoader(
     private fun rustExtractedFile(entryName: String, index: Int): File? {
         val archive = archiveFile ?: return null
         if (reader.encrypted || !RustDownloader.isAvailable) return null
+        // Skip redundant JNI call when the batch central-directory listing
+        // already told us this entry is not plain STORE.
+        val known = batchEntries?.get(entryName)
+        if (known != null && (!known.stored || known.encrypted)) return null
         return try {
             tmpDir.mkdirs()
             val dest = File(tmpDir, "rust_$index.bin")
@@ -241,7 +245,7 @@ private class SliceInputStream(file: File, offset: Long, length: Long) : InputSt
 
     init {
         val fileLength = file.length()
-        require(offset >= 0 && length >= 0 && offset + length <= fileLength) {
+        require(offset >= 0 && length >= 0 && length <= fileLength - offset) {
             "slice out of bounds: offset=$offset length=$length file=$fileLength"
         }
     }
@@ -249,11 +253,11 @@ private class SliceInputStream(file: File, offset: Long, length: Long) : InputSt
     private val input = RandomAccessFile(file, "r").also { it.seek(offset) }
 
     private var remaining = length
+    private val oneByte = ByteArray(1)
 
     override fun read(): Int {
-        val buffer = ByteArray(1)
-        val read = read(buffer, 0, 1)
-        return if (read < 0) -1 else buffer[0].toInt() and 0xFF
+        val read = read(oneByte, 0, 1)
+        return if (read < 0) -1 else oneByte[0].toInt() and 0xFF
     }
 
     override fun read(buffer: ByteArray, off: Int, len: Int): Int {

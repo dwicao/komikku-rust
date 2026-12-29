@@ -222,9 +222,11 @@ fn sniff_extension(bytes: &[u8]) -> Option<&'static str> {
         } else {
             None
         }
-    } else if bytes.len() >= 12 && &bytes[4..8] == b"JXL " {
-        // ISOBMFF container: box size (4) + "JXL " brand + CRLF signature.
-        // (The old 8-byte space-padded compare could never match.)
+    } else if bytes.len() >= 12
+        && bytes[..4] == [0x00, 0x00, 0x00, 0x0C]
+        && &bytes[4..12] == b"JXL \x0D\x0A\x87\x0A"
+    {
+        // ISOBMFF container: 12-byte signature box (size=12, "JXL ", CRLF LF).
         Some("jxl")
     } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0x0A {
         Some("jxl")
@@ -466,36 +468,9 @@ async fn download_page(
         };
 
         let mut builder = client.get(&page.url);
-        // Conditional request from the shared validator cache (Phase 4):
-        // a 304 saves the whole page body; validators are refreshed below
-        // on every 200 response and persisted once per batch in `run`.
-        // Validators are only sent when the completed page file already
-        // exists (same rule as komikku-network::fetch_to_file): a 304
-        // against nothing on disk cannot be satisfied.
-        let page_exists = existing_bases(dir.to_str().unwrap_or("")).contains(&page.filename);
-        if page_exists {
-            if let Some(cache) = &config.etag_cache {
-                let validators = lock(cache)
-                    .get(&page.url)
-                    .map(|(etag, last_modified)| (etag.to_string(), last_modified.to_string()));
-                if let Some((etag, last_modified)) = validators {
-                    if !etag.is_empty() {
-                        if let Ok(value) =
-                            reqwest::header::HeaderValue::from_bytes(etag.as_bytes())
-                        {
-                            builder = builder.header(reqwest::header::IF_NONE_MATCH, value);
-                        }
-                    }
-                    if !last_modified.is_empty() {
-                        if let Ok(value) =
-                            reqwest::header::HeaderValue::from_bytes(last_modified.as_bytes())
-                        {
-                            builder = builder.header(reqwest::header::IF_MODIFIED_SINCE, value);
-                        }
-                    }
-                }
-            }
-        }
+        // `run()` already skipped existing pages on startup, so reaching
+        // here means there is no local copy to revalidate against — avoid
+        // sending conditional headers that would fail with a bare 304.
         for (name, value) in &page.headers {
             if let (Ok(name), Ok(value)) = (
                 reqwest::header::HeaderName::from_bytes(name.as_bytes()),
@@ -539,6 +514,8 @@ async fn download_page(
                         Ok(mut file) => {
                             let mut first: Vec<u8> = Vec::new();
                             let mut stream_error: Option<String> = None;
+                            const WRITE_BUF_CAP: usize = 128 * 1024;
+                            let mut write_buf = Vec::with_capacity(WRITE_BUF_CAP);
                             loop {
                                 if is_stopped() {
                                     stream_error = Some("stopped".to_string());
@@ -558,9 +535,27 @@ async fn download_page(
                                             let take = (16 - first.len()).min(bytes.len());
                                             first.extend_from_slice(&bytes[..take]);
                                         }
-                                        if let Err(e) = file.write_all(&bytes).await {
-                                            stream_error = Some(format!("write: {e}"));
-                                            break;
+                                        if bytes.len() >= WRITE_BUF_CAP {
+                                            if !write_buf.is_empty() {
+                                                if let Err(e) = file.write_all(&write_buf).await {
+                                                    stream_error = Some(format!("write: {e}"));
+                                                    break;
+                                                }
+                                                write_buf.clear();
+                                            }
+                                            if let Err(e) = file.write_all(&bytes).await {
+                                                stream_error = Some(format!("write: {e}"));
+                                                break;
+                                            }
+                                        } else {
+                                            if write_buf.len() + bytes.len() > WRITE_BUF_CAP {
+                                                if let Err(e) = file.write_all(&write_buf).await {
+                                                    stream_error = Some(format!("write: {e}"));
+                                                    break;
+                                                }
+                                                write_buf.clear();
+                                            }
+                                            write_buf.extend_from_slice(&bytes);
                                         }
                                     }
                                     Ok(None) => break,
@@ -568,6 +563,11 @@ async fn download_page(
                                         stream_error = Some(format!("body: {e}"));
                                         break;
                                     }
+                                }
+                            }
+                            if stream_error.is_none() && !write_buf.is_empty() {
+                                if let Err(e) = file.write_all(&write_buf).await {
+                                    stream_error = Some(format!("write: {e}"));
                                 }
                             }
                             match stream_error {
@@ -825,12 +825,10 @@ async fn run(manifest_path: &str, progress_path: &str) -> String {
 /// on the same runtime; cancellation goes through the shared token.
 pub fn download_manifest(manifest_path: &str, progress_path: &str) -> String {
     komikku_core::init_logging();
-    // The global token scopes ONLY bulk-download batches: reset it at
-    // batch entry so a previous pause/stop cannot poison the next run,
-    // while a stop requested mid-batch still lands. Archive/verify/
-    // backup/extract/optimize operations use their own scoped tokens
-    // and are never aborted by download pause/stop (see their JNI fns).
-    cancellation().reset();
+    // Do NOT unconditionally call cancellation().reset() here: when two
+    // chapters run concurrently and the user hits Pause right as chapter B
+    // starts on an IO thread, resetting here would silently un-cancel
+    // chapter A. Kotlin explicitly calls requestStop(false) on user resume.
     log::info!("rust download batch starting: manifest={manifest_path}");
     let started = Instant::now();
     let result = komikku_core::shared_runtime().block_on(run(manifest_path, progress_path));
@@ -858,7 +856,7 @@ pub extern "system" fn JNI_OnLoad(
 
 // --- JNI boundary (called from eu.kanade.tachiyomi.data.download.RustDownloader) ---
 
-use jni::objects::{JByteArray, JObject, JString, ReleaseMode};
+use jni::objects::{JByteArray, JObject, JString};
 use jni::sys::{jboolean, jbyte, jbyteArray, jdoubleArray, jint, jlong, jlongArray, jstring};
 use jni::JNIEnv;
 
@@ -1153,11 +1151,17 @@ pub extern "system" fn Java_tachiyomi_domain_chapter_service_RustChapterRecognit
 // compact results out); no per-item calls, no image bytes over JNI.
 
 fn jni_byte_array_arg(env: &mut JNIEnv<'_>, array: &JByteArray<'_>) -> Option<Vec<u8>> {
-    // jni 0.21 replaced get_byte_array_elements with the generic
-    // get_array_elements. NoCopyBack is safe here: we only read through
-    // the guard and copy everything out before it is dropped.
-    let guard = unsafe { env.get_array_elements::<jbyte>(array, ReleaseMode::NoCopyBack) }.ok()?;
-    Some(guard.iter().map(|b| *b as u8).collect())
+    let len = env.get_array_length(array).ok()? as usize;
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let mut buf = vec![0u8; len];
+    // SAFETY: jbyte is i8 and u8/i8 share size/alignment; `buf` is
+    // exclusively owned and overwritten by get_byte_array_region.
+    let signed: &mut [jbyte] =
+        unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut jbyte, len) };
+    env.get_byte_array_region(array, 0, signed).ok()?;
+    Some(buf)
 }
 
 fn jni_byte_array_result(env: &mut JNIEnv<'_>, bytes: &[u8]) -> jbyteArray {
@@ -1216,13 +1220,26 @@ pub extern "system" fn Java_tachiyomi_domain_chapter_service_RustChapterRecognit
     let bytes = jni_byte_array_arg(&mut env, &request);
     let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let bytes = bytes?;
-        let items = komikku_domain::binary::decode_chapter_parse_request(&bytes)?;
-        Some(
-            items
-                .iter()
-                .map(|item| komikku_domain::parse_chapter_number(&item.title, &item.name, item.known))
-                .collect::<Vec<f64>>(),
-        )
+        let items = komikku_domain::binary::decode_chapter_parse_request_borrowed(&bytes)?;
+        let mut last_title: Option<&str> = None;
+        let mut last_title_lower = String::new();
+        let mut out = Vec::with_capacity(items.len());
+        for item in &items {
+            if last_title != Some(item.title) {
+                last_title_lower = if item.title.is_ascii() {
+                    item.title.to_ascii_lowercase()
+                } else {
+                    item.title.to_lowercase()
+                };
+                last_title = Some(item.title);
+            }
+            out.push(komikku_domain::parse_chapter_number_with_lower_title(
+                &last_title_lower,
+                item.name,
+                item.known,
+            ));
+        }
+        Some(out)
     }))
     .unwrap_or(None);
     match output {
@@ -1359,39 +1376,73 @@ static FETCH_ETAG_CACHE: OnceLock<Arc<Mutex<komikku_network::ETagCache>>> = Once
 /// so the map stays bounded by genuinely in-flight requests.
 static FETCH_TOKENS: OnceLock<Mutex<HashMap<jlong, komikku_core::CancellationToken>>> =
     OnceLock::new();
+/// Bounded tombstone set so a cancel that arrives BEFORE `nativeFetchToFile`
+/// enters on the IO thread still cancels the fetch instead of being lost.
+static CANCELLED_FETCH_IDS: OnceLock<Mutex<std::collections::VecDeque<jlong>>> = OnceLock::new();
+const MAX_CANCELLED_FETCH_IDS: usize = 512;
 
 fn fetch_tokens() -> &'static Mutex<HashMap<jlong, komikku_core::CancellationToken>> {
     FETCH_TOKENS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cancelled_fetch_ids() -> &'static Mutex<std::collections::VecDeque<jlong>> {
+    CANCELLED_FETCH_IDS.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
 }
 
 fn fetch_token(request_id: jlong) -> komikku_core::CancellationToken {
     if request_id == 0 {
         return komikku_core::CancellationToken::new();
     }
-    let tokens = fetch_tokens();
-    let mut map = lock(tokens);
-    map.entry(request_id)
-        .or_insert_with(komikku_core::CancellationToken::new)
-        .clone()
+    let pre_cancelled = {
+        let mut dead = lock(cancelled_fetch_ids());
+        if let Some(pos) = dead.iter().position(|id| *id == request_id) {
+            dead.remove(pos);
+            true
+        } else {
+            false
+        }
+    };
+    let token = komikku_core::CancellationToken::new();
+    if pre_cancelled {
+        token.cancel();
+        return token;
+    }
+    let mut map = lock(fetch_tokens());
+    map.entry(request_id).or_insert_with(|| token.clone()).clone()
 }
 
 fn remove_fetch_token(request_id: jlong) {
     if request_id == 0 {
         return;
     }
-    let tokens = fetch_tokens();
-    let mut map = lock(tokens);
+    let mut map = lock(fetch_tokens());
     map.remove(&request_id);
+}
+
+struct FetchTokenGuard(jlong);
+
+impl Drop for FetchTokenGuard {
+    fn drop(&mut self) {
+        remove_fetch_token(self.0);
+    }
 }
 
 fn cancel_fetch(request_id: jlong) {
     if request_id == 0 {
         return;
     }
-    let tokens = fetch_tokens();
-    let mut map = lock(tokens);
-    if let Some(token) = map.remove(&request_id) {
+    let removed = {
+        let mut map = lock(fetch_tokens());
+        map.remove(&request_id)
+    };
+    if let Some(token) = removed {
         token.cancel();
+    } else {
+        let mut dead = lock(cancelled_fetch_ids());
+        while dead.len() >= MAX_CANCELLED_FETCH_IDS {
+            dead.pop_front();
+        }
+        dead.push_back(request_id);
     }
 }
 
@@ -1429,12 +1480,26 @@ fn save_fetch_etag_debounced(
     path: &Path,
 ) {
     let cell = FETCH_ETAG_LAST_SAVE.get_or_init(|| Mutex::new(Instant::now() - Duration::from_secs(3600)));
-    let mut last = lock(cell);
-    if last.elapsed() >= Duration::from_secs(30) {
-        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.save(path) {
+    let should_save = {
+        let mut last = lock(cell);
+        if last.elapsed() >= Duration::from_secs(30) {
             *last = Instant::now();
+            true
+        } else {
+            false
         }
+    };
+    if !should_save {
+        return;
+    }
+    // Snapshot & release the mutex BEFORE doing synchronous disk I/O so
+    // concurrent downloads and reader fetches are never stalled.
+    let snapshot = {
+        let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        guard.snapshot_tsv_if_dirty()
+    };
+    if let Some(tsv) = snapshot {
+        komikku_network::ETagCache::write_tsv_atomic(path, &tsv);
     }
 }
 
@@ -1478,7 +1543,8 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nat
         let host = komikku_network::host_of(&url);
         let gate = host_gate_for(&host, per_host_limit.max(1) as usize, rate_per_host_per_sec);
         let token = fetch_token(request_id);
-        let runtime = komikku_core::shared_runtime();
+        let _token_guard = FetchTokenGuard(request_id);
+        let runtime = komikku_core::foreground_runtime();
         let result = runtime.block_on(komikku_network::fetch_to_file(
             &komikku_network::shared_client(8),
             &url,
@@ -1489,7 +1555,7 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nat
             &token,
             &komikku_network::FetchOptions::default(),
         ));
-        remove_fetch_token(request_id);
+        drop(_token_guard);
         match result {
             Ok(outcome) => {
                 if let Some(cache) = cache {
@@ -1554,7 +1620,6 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_download_RustDownloader_nat
 ) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         komikku_network::warmup_shared_client();
-        let _ = komikku_network::shared_client(8);
     }));
 }
 

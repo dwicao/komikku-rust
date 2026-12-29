@@ -128,14 +128,16 @@ class RecommendationSearchHelper(val context: Context) {
                                 .filterLibraryItemsIfEnabled(source, libraryManga, tracks)
 
                             // Add or update the result collection for the current source
-                            resultsMap.getOrPut(recSourceId) {
-                                SearchResults(
-                                    recSourceName = source.name,
-                                    recSourceCategoryResId = source.category.resourceId,
-                                    recAssociatedSourceId = source.associatedSourceId,
-                                    results = mutableListOf(),
-                                )
-                            }.results.addAll(mangas)
+                            synchronized(resultsMap) {
+                                resultsMap.getOrPut(recSourceId) {
+                                    SearchResults(
+                                        recSourceName = source.name,
+                                        recSourceCategoryResId = source.category.resourceId,
+                                        recAssociatedSourceId = source.associatedSourceId,
+                                        results = mutableListOf(),
+                                    )
+                                }.results.addAll(mangas)
+                            }
                         } catch (_: NoResultsException) {
                             // KMK -->
                             // Throwable, not Exception: an Error from an extension (TODO(), a class missing from the
@@ -153,6 +155,10 @@ class RecommendationSearchHelper(val context: Context) {
             }
 
             val rankedMap = resultsMap.map {
+                val firstByUrl = HashMap<String, SManga>(it.value.results.size)
+                for (manga in it.value.results) {
+                    firstByUrl.putIfAbsent(manga.url, manga)
+                }
                 RankedSearchResults(
                     recSourceName = it.value.recSourceName,
                     recSourceCategoryResId = it.value.recSourceCategoryResId,
@@ -164,10 +170,9 @@ class RecommendationSearchHelper(val context: Context) {
                         .entries
                         // Sort by occurrences desc
                         .sortedByDescending(Map.Entry<String, Int>::value)
-                        // Resolve SManga instances from URL keys
+                        // Resolve SManga instances from URL keys in O(1)
                         .associate { (url, count) ->
-                            val manga = it.value.results.first { manga -> manga.url == url }
-                            manga to count
+                            firstByUrl.getValue(url) to count
                         },
                 )
             }

@@ -476,11 +476,14 @@ class Downloader(
             if (downloadPreferences.saveChaptersAsCBZ.get()) {
                 archiveChapter(mangaDir, chapterDirname, tmpDir)
             } else {
+                // KMK -->
+                // Create .nomedia inside tmpDir BEFORE rename (not after,
+                // and not inside a CBZ archive).
+                DiskUtil.createNoMediaFile(tmpDir, context)
+                // KMK <--
                 tmpDir.renameTo(chapterDirname)
             }
             cache.addChapter(chapterDirname, mangaDir, download.manga)
-
-            DiskUtil.createNoMediaFile(tmpDir, context)
 
             download.status = Download.State.DOWNLOADED
         } catch (error: Throwable) {
@@ -649,7 +652,7 @@ class Downloader(
                 it.name?.startsWith("$filename.") == true
             }
             if (file != null) {
-                splitTallImageIfNeeded(page, tmpDir)
+                splitTallImageIfNeeded(page, tmpDir, digitCount, file)
                 page.uri = file.uri
             }
             page.progress = 100
@@ -848,18 +851,24 @@ class Downloader(
         return ImageUtil.getExtensionFromMimeType(mime) { file.openInputStream() }
     }
 
-    private fun splitTallImageIfNeeded(page: Page, tmpDir: UniFile) {
+    private fun splitTallImageIfNeeded(
+        page: Page,
+        tmpDir: UniFile,
+        digitCount: Int = 3,
+        knownFile: UniFile? = null,
+    ) {
         if (!downloadPreferences.splitTallImages.get()) return
+
+        val filenamePrefix = "%0${digitCount.coerceAtLeast(3)}d".format(Locale.ENGLISH, page.number)
+        val imageFile = knownFile ?: tmpDir.listFiles()?.firstOrNull { it.name.orEmpty().startsWith(filenamePrefix) }
 
         // KMK -->
         // Rust header probe: when it confidently reports a non-animated,
         // non-tall image, skip Kotlin's full-buffer read + bounds decode.
         // Any doubt (missing fields, SAF path, probe failure) falls through
         // to the unchanged Kotlin path below.
-        if (tmpDir.uri.scheme == "file") {
-            val probePrefix = "%03d".format(Locale.ENGLISH, page.number)
-            val probeFile = tmpDir.listFiles()?.firstOrNull { it.name.orEmpty().startsWith(probePrefix) }
-            val probePath = probeFile?.uri?.path
+        if (tmpDir.uri.scheme == "file" && imageFile != null) {
+            val probePath = imageFile.uri.path
             if (probePath != null) {
                 val info = RustDownloader.probeImage(probePath)
                 if (info != null && info.optBoolean("ok", false) &&
@@ -872,16 +881,15 @@ class Downloader(
         // KMK <--
 
         try {
-            val filenamePrefix = "%03d".format(Locale.ENGLISH, page.number)
-            val imageFile = tmpDir.listFiles()?.firstOrNull { it.name.orEmpty().startsWith(filenamePrefix) }
+            val targetFile = imageFile
                 ?: error(context.stringResource(MR.strings.download_notifier_split_page_not_found, page.number))
 
             // If the original page was previously split, then skip
-            if (imageFile.name.orEmpty().startsWith("${filenamePrefix}__")) return
+            if (targetFile.name.orEmpty().startsWith("${filenamePrefix}__")) return
 
             ImageUtil.splitTallImage(
                 tmpDir,
-                imageFile,
+                targetFile,
                 filenamePrefix,
             )
         } catch (e: Exception) {

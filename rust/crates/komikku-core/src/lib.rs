@@ -91,19 +91,14 @@ impl CancellationToken {
     }
 
     /// Sleeps until `duration` elapses or the token is cancelled.
-    /// Returns `false` when cancelled. Polls in short slices so a cancel
-    /// lands within ~100 ms even during long backoff/cooldown waits.
+    /// Returns `false` when cancelled. Driven directly by [cancelled]
+    /// via `tokio::select!` so cancellation wakes immediately with zero
+    /// polling overhead.
     pub async fn sleep_or_cancelled(&self, duration: Duration) -> bool {
-        let deadline = std::time::Instant::now() + duration;
-        loop {
-            if self.is_cancelled() {
-                return false;
-            }
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                return true;
-            }
-            tokio::time::sleep((deadline - now).min(Duration::from_millis(100))).await;
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => false,
+            _ = tokio::time::sleep(duration) => true,
         }
     }
 }
@@ -115,14 +110,36 @@ impl CancellationToken {
 /// Typed errors for the Rust engine. FFI layers map these into their own
 /// structured result shapes (e.g. the downloader's progress JSON) instead
 /// of unwrapping Results across the boundary.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum CoreError {
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("runtime error: {0}")]
+    Io(std::io::Error),
     Runtime(String),
-    #[error("cancelled")]
     Cancelled,
+}
+
+impl std::fmt::Display for CoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CoreError::Io(e) => write!(f, "io error: {e}"),
+            CoreError::Runtime(msg) => write!(f, "runtime error: {msg}"),
+            CoreError::Cancelled => write!(f, "cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for CoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            CoreError::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for CoreError {
+    fn from(e: std::io::Error) -> Self {
+        CoreError::Io(e)
+    }
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;
@@ -132,6 +149,7 @@ pub type CoreResult<T> = Result<T, CoreError>;
 // ---------------------------------------------------------------------------
 
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static FOREGROUND_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
 // ---------------------------------------------------------------------------
 // Background thread priority (Android)
@@ -201,6 +219,23 @@ pub fn shared_runtime() -> &'static tokio::runtime::Runtime {
                         panic!("failed to build Tokio runtime: {multi_err}")
                     })
             }
+        }
+    })
+}
+
+/// Dedicated small Tokio runtime at default OS scheduling priority for
+/// foreground, user-visible work (online reader page fetch), so visible
+/// pages never stall behind nice-10 bulk download jobs on big.LITTLE SoCs.
+pub fn foreground_runtime() -> &'static tokio::runtime::Runtime {
+    FOREGROUND_RUNTIME.get_or_init(|| {
+        match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(4)
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(_) => shared_runtime(),
         }
     })
 }

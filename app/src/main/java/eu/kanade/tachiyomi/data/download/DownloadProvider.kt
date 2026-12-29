@@ -166,13 +166,12 @@ class DownloadProvider(
         source: Source,
     ): List<UniFile> {
         val mangaDir = findMangaDir(/* SY --> */ manga.ogTitle /* SY <-- */, source) ?: return emptyList()
+        val validNames = chapters
+            .flatMap { getValidChapterDirNames(it.name, it.scanlator, it.url) }
+            .toHashSet()
         return mangaDir.listFiles().orEmpty().asList().filter {
-            chapters.find { chp ->
-                getValidChapterDirNames(chp.name, chp.scanlator, chp.url).any { dir ->
-                    mangaDir.findFile(dir) != null
-                }
-            } == null ||
-                it.name?.endsWith(Downloader.TMP_DIR_SUFFIX) == true
+            val name = it.name ?: return@filter false
+            name !in validNames || name.endsWith(Downloader.TMP_DIR_SUFFIX)
         }
     }
     // SY <--

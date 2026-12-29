@@ -36,17 +36,21 @@ object MemoColumnAdapter : ColumnAdapter<JsonObject, ByteArray> {
     // (and its string allocation) for the overwhelmingly common case.
     // KMK <--
     private val emptyMemo = byteArrayOf(0x7B, 0x7D) // "{}"
+    private val emptyJsonObject = JsonObject(emptyMap())
 
     override fun decode(databaseValue: ByteArray): JsonObject {
         // KMK -->
         if (databaseValue.isEmpty() || databaseValue.contentEquals(emptyMemo)) {
-            return JsonObject(emptyMap())
+            return emptyJsonObject
         }
         // KMK <--
         return Json.decodeFromString<JsonObject>(databaseValue.decodeToString())
     }
 
     override fun encode(value: JsonObject): ByteArray {
+        // KMK -->
+        if (value.isEmpty()) return emptyMemo
+        // KMK <--
         return value.toString().encodeToByteArray()
     }
 }

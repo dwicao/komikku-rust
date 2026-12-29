@@ -52,7 +52,7 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.komikku-backup]
-opt-level = "s"
+opt-level = 3
 
 [profile.release.package.komikku-downloader]
 opt-level = "s"

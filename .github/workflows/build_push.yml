@@ -157,7 +157,7 @@ jobs:
         # Telemetry (and its google-services.json requirement) is only
         # compiled in when the secret exists; forks build preview without it.
         run: |
-          if [ -n "${{ secrets.GOOGLE_SERVICES_JSON }}" ]; then
+          if [ "$HAS_GOOGLE_SERVICES" = "true" ]; then
             ./gradlew assemblePreview -Pinclude-telemetry -Penable-updater -Pkmk-arm64-only
           else
             ./gradlew assemblePreview -Penable-updater -Pkmk-arm64-only
@@ -169,7 +169,7 @@ jobs:
         run: |
           echo "--- libkomikku_downloader.so (bytes) ---"
           find app/src/main/jniLibs -name "*.so" -exec wc -c {} \; || true
-          echo "--- preview APKs (baseline rust-v1.14.3.3 release arm64: 38360483 bytes) ---"
+          echo "--- preview APKs (baseline rust-v1.14.3.4 release arm64) ---"
           find app/build/outputs/apk -name "*.apk" -exec wc -c {} \; || true
       # KMK <--
 

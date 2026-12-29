@@ -190,7 +190,7 @@ cargo test --manifest-path rust/Cargo.toml # CI Rust host tests
 
 **Workflows** (`.github/workflows/`):
 <!-- KMK -->
-- `build_push.yml` – push to `master`: the fork's CI gate. Fast-fail order: `spotlessCheck` + `cargo fmt --check` first, then Rust `.so` build (arm64-v8a), host `cargo test`, `assemblePreview`, unit tests, SQLDelight verify; clippy only when `rust/**` changed (non-blocking)
+- `build_push.yml` – push to `master`: the fork's CI gate. Fast-fail order: `spotlessCheck` (blocking) + `cargo fmt --check` (non-blocking) first, then clippy (only when `rust/**` changed, non-blocking), Rust `.so` build (arm64-v8a), host `cargo test`, `assemblePreview`, unit tests, SQLDelight verify
 - `rust_release.yml` – `rust-v*` tags: full-LTO Rust release (`--locked`), FOSS APK signed with the AOSP test key, GitHub Release publishing
 - `build_preview.yml`, `build_dispatch_preview.yml`, `build_benchmark.yml` – manual dispatch builders
 - `build_pull_request.yml`, `build_release.yml`, `codeberg_mirror.yml`, `pr_triage.yml`, `pr_label.yml`, `update_website.yml` – neutralized to `workflow_dispatch` only on this fork (upstream automation that needs secrets/bots this fork doesn't have; re-enabling is a deliberate manual change)

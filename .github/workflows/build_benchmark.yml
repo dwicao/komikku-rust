@@ -71,8 +71,27 @@ jobs:
           set -e
           mkdir -p "$RUNNER_TEMP/aosp-testkey"
           cd "$RUNNER_TEMP/aosp-testkey"
-          curl -fsSL "https://raw.githubusercontent.com/aosp-mirror/platform_build/main/target/product/security/testkey.pk8" -o testkey.pk8
-          curl -fsSL "https://raw.githubusercontent.com/aosp-mirror/platform_build/main/target/product/security/testkey.x509.pem" -o testkey.x509.pem
+          fetch_raw() {
+            for branch in main master; do
+              if curl -fsSL "https://raw.githubusercontent.com/aosp-mirror/platform_build/$branch/target/product/security/testkey.pk8" -o testkey.pk8 \
+                 && curl -fsSL "https://raw.githubusercontent.com/aosp-mirror/platform_build/$branch/target/product/security/testkey.x509.pem" -o testkey.x509.pem \
+                 && [ -s testkey.pk8 ] && [ -s testkey.x509.pem ]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+          fetch_gitiles() {
+            for ref in refs/heads/main refs/heads/master main master; do
+              if curl -fsSL "https://android.googlesource.com/platform/build/+/$ref/target/product/security/testkey.pk8?format=TEXT" | base64 -d > testkey.pk8 \
+                 && curl -fsSL "https://android.googlesource.com/platform/build/+/$ref/target/product/security/testkey.x509.pem?format=TEXT" | base64 -d > testkey.x509.pem \
+                 && [ -s testkey.pk8 ] && [ -s testkey.x509.pem ]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+          fetch_raw || fetch_gitiles
           test -s testkey.pk8 && test -s testkey.x509.pem
           # Same pins as rust_release.yml (verified against both
           # aosp-mirror and googlesource, 2026-12-28).
@@ -88,7 +107,7 @@ jobs:
           find app/build/outputs/apk/benchmark macrobenchmark/build/outputs/apk/benchmark -name "*.apk" -type f | while read -r apk; do
             out="dist/$(basename "$apk" .apk)-testkey.apk"
             echo "Signing $apk -> $out"
-            "$BUILD_TOOLS/zipalign" -p -f 4 "$apk" "$RUNNER_TEMP/aligned.apk"
+            "$BUILD_TOOLS/zipalign" -P 16 -f 4 "$apk" "$RUNNER_TEMP/aligned.apk"
             "$BUILD_TOOLS/apksigner" sign \
               --key "$KEY_DIR/testkey.pk8" \
               --cert "$KEY_DIR/testkey.x509.pem" \

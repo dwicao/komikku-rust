@@ -21,8 +21,11 @@ class TrackRepositoryImpl(
     }
 
     override suspend fun getTracksByMangaIds(mangaIds: List<Long>): List<Track> {
-        return handler.awaitList {
-            manga_syncQueries.getTracksByMangaIds(mangaIds, TrackMapper::mapTrack)
+        if (mangaIds.isEmpty()) return emptyList()
+        return mangaIds.chunked(900).flatMap { chunk ->
+            handler.awaitList {
+                manga_syncQueries.getTracksByMangaIds(chunk, TrackMapper::mapTrack)
+            }
         }
     }
     // SY <--

@@ -259,26 +259,56 @@ impl LibraryIndex {
         scored.into_iter().map(|(id, _, _)| id).collect()
     }
 
-    /// Union of the buckets of every trigram of every query word.
-    ///
-    /// The previous rarest-bucket shortcut could drop true fuzzy
-    /// matches: with a typo like "xleing" for "leveling", the rarest
-    /// *present* query trigram may be "ein" (some other entry), and the
-    /// fuzzy-equal entry shares only the commoner "ing" — restricting
-    /// candidates to the rarest bucket excluded it before scoring.
-    /// Unioning all buckets keeps a superset of plausible matches
-    /// (bounded by the library size) and lets exact scoring decide.
+    /// Two-tier trigram candidate narrowing:
+    /// 1. For multi-trigram queries, intersect the smallest buckets first
+    ///    so exact/substring queries (e.g. `"solo leveling"`) score only
+    ///    a handful of candidates instead of unioning common trigrams
+    ///    like `"ing"`/`"eve"` across most of the library.
+    /// 2. If the intersection is empty (e.g. a typo like `"xleing"`),
+    ///    fall back to the union of buckets so fuzzy scoring still finds
+    ///    typo matches.
     fn trigram_candidates(&self, words: &[String]) -> Option<Vec<i64>> {
-        let mut seen: HashSet<i64> = HashSet::new();
-        let mut out: Vec<i64> = Vec::new();
+        let mut word_trigrams: Vec<[char; 3]> = Vec::new();
         for word in words {
             for trigram in trigrams_of(word) {
-                if let Some(bucket) = self.trigrams.get(&trigram) {
-                    for id in bucket {
-                        if seen.insert(*id) {
-                            out.push(*id);
-                        }
-                    }
+                word_trigrams.push(trigram);
+            }
+        }
+        if word_trigrams.is_empty() {
+            return None;
+        }
+        // Collect matching buckets sorted smallest-first.
+        let mut buckets: Vec<&Vec<i64>> = word_trigrams
+            .iter()
+            .filter_map(|t| self.trigrams.get(t))
+            .collect();
+        if buckets.is_empty() {
+            return None;
+        }
+        buckets.sort_by_key(|b| b.len());
+
+        // Fast tier: intersect buckets when all query trigrams exist.
+        if buckets.len() == word_trigrams.len() {
+            let mut intersection: HashSet<i64> = buckets[0].iter().copied().collect();
+            for bucket in &buckets[1..] {
+                let next: HashSet<i64> = bucket.iter().copied().collect();
+                intersection.retain(|id| next.contains(id));
+                if intersection.is_empty() {
+                    break;
+                }
+            }
+            if !intersection.is_empty() {
+                return Some(intersection.into_iter().collect());
+            }
+        }
+
+        // Fallback tier: union for typo recovery when intersection is empty.
+        let mut seen: HashSet<i64> = HashSet::new();
+        let mut out: Vec<i64> = Vec::new();
+        for bucket in buckets {
+            for id in bucket {
+                if seen.insert(*id) {
+                    out.push(*id);
                 }
             }
         }
@@ -423,6 +453,11 @@ pub fn encode_entries(entries: &[LibraryEntry]) -> Vec<u8> {
 pub fn decode_entries(bytes: &[u8]) -> Option<Vec<LibraryEntry>> {
     let mut reader = Reader::new(bytes);
     let count = reader.u32()? as usize;
+    // Minimum wire cost per entry: 7*8 (i64) + 1 (u8) + 4 (cat count)
+    // + 5*4 (strings) + 2*4 (lists) + 2*8 (downloaded/bookmark) = 105 bytes.
+    if count > reader.remaining() / 105 {
+        return None;
+    }
     let mut entries = Vec::with_capacity(count.min(1_000_000));
     for _ in 0..count {
         let id = reader.i64()?;
@@ -434,6 +469,9 @@ pub fn decode_entries(bytes: &[u8]) -> Option<Vec<LibraryEntry>> {
         let status = reader.i64()?;
         let favorite = reader.u8()? != 0;
         let category_count = reader.u32()? as usize;
+        if category_count > reader.remaining() / 8 {
+            return None;
+        }
         let mut category_ids = Vec::with_capacity(category_count.min(1_000_000));
         for _ in 0..category_count {
             category_ids.push(reader.i64()?);

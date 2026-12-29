@@ -55,11 +55,20 @@ pub fn rand_below(n: u64) -> u64 {
     if n == 0 {
         return 0;
     }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    nanos % n
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let seed = STATE
+        .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+        ^ SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+    // SplitMix64 mixing: lock-free, avoids lockstep modulo collisions.
+    let mut z = seed;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    ((z as u128 * n as u128) >> 64) as u64
 }
 
 /// Delay before the next attempt. `Retry-After` (delta-seconds) wins and
@@ -351,6 +360,14 @@ impl ETagCache {
                 let last_modified = parts.next().unwrap_or("").to_string();
                 let key = url.to_string();
                 if !cache.entries.contains_key(&key) {
+                    while cache.entries.len() >= ETAG_CACHE_MAX_ENTRIES {
+                        match cache.order.pop_front() {
+                            Some(oldest) => {
+                                cache.entries.remove(&oldest);
+                            }
+                            None => break,
+                        }
+                    }
                     cache.order.push_back(key.clone());
                 }
                 cache.entries.insert(key, (etag.to_string(), last_modified));
@@ -364,7 +381,10 @@ impl ETagCache {
     }
 
     pub fn put(&mut self, url: &str, etag: &str, last_modified: &str) {
-        if url.contains(['\t', '\n']) || etag.contains(['\t', '\n']) || last_modified.contains(['\t', '\n']) {
+        if url.contains(['\t', '\n', '\r'])
+            || etag.contains(['\t', '\n', '\r'])
+            || last_modified.contains(['\t', '\n', '\r'])
+        {
             return;
         }
         if etag.is_empty() && last_modified.is_empty() {
@@ -397,14 +417,13 @@ impl ETagCache {
         self.dirty
     }
 
-    /// Atomically persists the cache. Returns `false` when nothing changed
-    /// since load/last save or the write failed (the in-memory cache stays
-    /// valid either way).
-    pub fn save(&mut self, path: &Path) -> bool {
+    /// Serializes the current dirty cache to a TSV string and clears the
+    /// dirty flag so callers can release the mutex before doing disk I/O.
+    pub fn snapshot_tsv_if_dirty(&mut self) -> Option<String> {
         if !self.dirty {
-            return false;
+            return None;
         }
-        let mut out = String::new();
+        let mut out = String::with_capacity(self.entries.len() * 64);
         for (url, (etag, last_modified)) in &self.entries {
             out.push_str(url);
             out.push('\t');
@@ -413,9 +432,12 @@ impl ETagCache {
             out.push_str(last_modified);
             out.push('\n');
         }
-        // Unique sibling temp (pid + process-wide counter): the old fixed
-        // ".tmp" name collided when the downloader and reader caches were
-        // saved concurrently, corrupting each other's flush.
+        self.dirty = false;
+        Some(out)
+    }
+
+    /// Atomically writes a serialized TSV snapshot to `path`.
+    pub fn write_tsv_atomic(path: &Path, tsv: &str) -> bool {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
         let tmp = path.with_extension(format!(
@@ -423,9 +445,23 @@ impl ETagCache {
             std::process::id(),
             SAVE_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        let saved = std::fs::write(&tmp, out).is_ok() && std::fs::rename(&tmp, path).is_ok();
-        if saved {
-            self.dirty = false;
+        let ok = std::fs::write(&tmp, tsv).is_ok() && std::fs::rename(&tmp, path).is_ok();
+        if !ok {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        ok
+    }
+
+    /// Atomically persists the cache. Returns `false` when nothing changed
+    /// since load/last save or the write failed (the in-memory cache stays
+    /// valid either way).
+    pub fn save(&mut self, path: &Path) -> bool {
+        let Some(out) = self.snapshot_tsv_if_dirty() else {
+            return false;
+        };
+        let saved = Self::write_tsv_atomic(path, &out);
+        if !saved {
+            self.dirty = true;
         }
         saved
     }
@@ -489,13 +525,19 @@ pub fn shared_client(pool_max_idle_per_host: usize) -> reqwest::Client {
     SHARED_CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(30))
+                .connect_timeout(Duration::from_secs(15))
+                .read_timeout(Duration::from_secs(30))
                 .timeout(Duration::from_secs(120))
+                .tcp_keepalive(Duration::from_secs(30))
+                .pool_idle_timeout(Duration::from_secs(90))
                 .pool_max_idle_per_host(pool_max_idle_per_host.clamp(2, 16))
+                .http2_adaptive_window(true)
+                .http2_initial_stream_window_size(1024 * 1024)
+                .http2_initial_connection_window_size(4 * 1024 * 1024)
                 .gzip(true)
                 .brotli(true)
                 .build()
-                .unwrap_or_default()
+                .expect("reqwest shared client builder failed")
         })
         .clone()
 }
@@ -555,15 +597,13 @@ pub fn is_certificate_error(error: &reqwest::Error) -> bool {
 
     fn chain_matches(source: &(dyn std::error::Error + 'static)) -> bool {
         let text = source.to_string().to_ascii_lowercase();
-        const MARKERS: [&str; 10] = [
+        const MARKERS: [&str; 8] = [
             "certificate",
             "unknown issuer",
             "invalid peer",
             "self-signed",
             "self signed",
-            "rustls",
             "webpki",
-            "bad record mac",
             "not valid yet",
             "expired",
         ];
@@ -585,7 +625,7 @@ pub fn is_certificate_error(error: &reqwest::Error) -> bool {
         "invalid peer",
         "self-signed",
         "self signed",
-        "rustls",
+        "webpki",
     ];
     if MARKERS.iter().any(|m| text.contains(m)) {
         return true;
@@ -607,7 +647,7 @@ pub fn warmup_shared_client() {
     std::thread::Builder::new()
         .name("komikku-tls-warmup".to_string())
         .spawn(|| {
-            let _ = shared_client(6);
+            let _ = shared_client(8);
         })
         .ok();
 }
@@ -834,6 +874,8 @@ async fn run_fetch_attempt(
         }
     };
     let mut total: u64 = 0;
+    const WRITE_BUF_CAP: usize = 128 * 1024;
+    let mut write_buf = Vec::with_capacity(WRITE_BUF_CAP);
     loop {
         if token.is_cancelled() {
             let _ = tokio::fs::remove_file(&tmp_path).await;
@@ -849,11 +891,29 @@ async fn run_fetch_attempt(
         };
         match chunk_result {
             Ok(Some(bytes)) => {
-                if let Err(e) = file.write_all(&bytes).await {
-                    let _ = tokio::fs::remove_file(&tmp_path).await;
-                    return AttemptOutcome::Fatal(FetchError::Io(e));
-                }
                 total += bytes.len() as u64;
+                if bytes.len() >= WRITE_BUF_CAP {
+                    if !write_buf.is_empty() {
+                        if let Err(e) = file.write_all(&write_buf).await {
+                            let _ = tokio::fs::remove_file(&tmp_path).await;
+                            return AttemptOutcome::Fatal(FetchError::Io(e));
+                        }
+                        write_buf.clear();
+                    }
+                    if let Err(e) = file.write_all(&bytes).await {
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
+                        return AttemptOutcome::Fatal(FetchError::Io(e));
+                    }
+                } else {
+                    if write_buf.len() + bytes.len() > WRITE_BUF_CAP {
+                        if let Err(e) = file.write_all(&write_buf).await {
+                            let _ = tokio::fs::remove_file(&tmp_path).await;
+                            return AttemptOutcome::Fatal(FetchError::Io(e));
+                        }
+                        write_buf.clear();
+                    }
+                    write_buf.extend_from_slice(&bytes);
+                }
             }
             Ok(None) => break,
             Err(e) => {
@@ -863,6 +923,12 @@ async fn run_fetch_attempt(
                     delay: backoff(attempt, None),
                 };
             }
+        }
+    }
+    if !write_buf.is_empty() {
+        if let Err(e) = file.write_all(&write_buf).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return AttemptOutcome::Fatal(FetchError::Io(e));
         }
     }
     if let Err(e) = file.flush().await {
@@ -887,8 +953,12 @@ async fn run_fetch_attempt(
 }
 
 fn sibling_tmp_path(dest: &Path) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
     let mut text = dest.as_os_str().to_os_string();
-    text.push(".tmp");
+    text.push(format!(".tmp.{pid}.{seq}"));
     std::path::PathBuf::from(text)
 }
 

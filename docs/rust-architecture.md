@@ -35,7 +35,8 @@ image `ByteArray` payloads cross JNI; bodies stream to files in Rust.
 | `nativeProbeImage` | JSON | Header probe + split plan. |
 | `nativeArchiveDir` | JSON | Streaming CBZ writer (atomic commit). |
 | `nativeVerifyCbz` | JSON | CRC verification report. |
-| `nativeValidateBackup` | JSON | Low-frequency; readability wins over binary. |
+| `nativeValidateBackup` / `nativeValidateBackupFd` | JSON / fd | Low-frequency; readability wins over binary; fd variant supports SAF `content://` backups. |
+| `nativeDirSize` | path -> i64 | Off-heap directory sizing for cache settings. |
 | `nativeDiffChapterUrls` | JSON | Legacy fallback. |
 | `nativeDiffChapterUrlsBinary` | **binary** | `binary.rs` string-list codec; preferred path. |
 | `nativeParseChapterNumbers(Binary)` | JSON / **binary in, `double[]` out** | Binary preferred; triples `(title, name, known?)` in one call; numbers return as a primitive array (no codec roundtrip). |

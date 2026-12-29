@@ -31,6 +31,12 @@ impl Writer {
         Self::default()
     }
 
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(capacity),
+        }
+    }
+
     pub fn u8(&mut self, value: u8) {
         self.buf.push(value);
     }
@@ -145,15 +151,43 @@ impl<'a> Reader<'a> {
         ]))
     }
 
+    /// Zero-copy borrowed UTF-8 view when the bytes are valid UTF-8.
+    pub fn str_ref(&mut self) -> Option<&'a str> {
+        let len = self.u32()? as usize;
+        let end = self.pos.checked_add(len)?;
+        let slice = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        std::str::from_utf8(slice).ok()
+    }
+
     pub fn string(&mut self) -> Option<String> {
         let len = self.u32()? as usize;
-        let slice = self.bytes.get(self.pos..self.pos + len)?;
-        self.pos += len;
+        let end = self.pos.checked_add(len)?;
+        let slice = self.bytes.get(self.pos..end)?;
+        self.pos = end;
         Some(String::from_utf8_lossy(slice).into_owned())
+    }
+
+    pub fn str_list_borrowed(&mut self) -> Option<Vec<&'a str>> {
+        let count = self.u32()? as usize;
+        // Minimum wire cost per string is 4 bytes (u32 length).
+        let max_possible = self.remaining() / 4;
+        if count > max_possible {
+            return None;
+        }
+        let mut values = Vec::with_capacity(count.min(1_000_000));
+        for _ in 0..count {
+            values.push(self.str_ref()?);
+        }
+        Some(values)
     }
 
     pub fn string_list(&mut self) -> Option<Vec<String>> {
         let count = self.u32()? as usize;
+        let max_possible = self.remaining() / 4;
+        if count > max_possible {
+            return None;
+        }
         let mut values = Vec::with_capacity(count.min(1_000_000));
         for _ in 0..count {
             values.push(self.string()?);
@@ -163,6 +197,10 @@ impl<'a> Reader<'a> {
 
     pub fn ids(&mut self) -> Option<Vec<i64>> {
         let count = self.u32()? as usize;
+        let max_possible = self.remaining() / 8;
+        if count > max_possible {
+            return None;
+        }
         let mut values = Vec::with_capacity(count.min(1_000_000));
         for _ in 0..count {
             values.push(self.i64()?);
@@ -178,9 +216,44 @@ pub struct ChapterParseItem {
     pub known: Option<f64>,
 }
 
+/// Zero-copy borrowed twin of [ChapterParseItem] used by batch JNI parsing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BorrowedChapterParseItem<'a> {
+    pub title: &'a str,
+    pub name: &'a str,
+    pub known: Option<f64>,
+}
+
+pub fn decode_chapter_parse_request_borrowed(
+    bytes: &[u8],
+) -> Option<Vec<BorrowedChapterParseItem<'_>>> {
+    let mut reader = Reader::new(bytes);
+    let count = reader.u32()? as usize;
+    // Minimum wire cost per item: 2 u32 string lengths + 1 u8 has_known = 9 bytes.
+    if count > reader.remaining() / 9 {
+        return None;
+    }
+    let mut items = Vec::with_capacity(count.min(1_000_000));
+    for _ in 0..count {
+        let title = reader.str_ref()?;
+        let name = reader.str_ref()?;
+        let has_known = reader.u8()? != 0;
+        let known = if has_known { Some(reader.f64()?) } else { None };
+        items.push(BorrowedChapterParseItem { title, name, known });
+    }
+    if reader.is_exhausted() {
+        Some(items)
+    } else {
+        None
+    }
+}
+
 pub fn decode_chapter_parse_request(bytes: &[u8]) -> Option<Vec<ChapterParseItem>> {
     let mut reader = Reader::new(bytes);
     let count = reader.u32()? as usize;
+    if count > reader.remaining() / 9 {
+        return None;
+    }
     let mut items = Vec::with_capacity(count.min(1_000_000));
     for _ in 0..count {
         let title = reader.string()?;
@@ -197,7 +270,7 @@ pub fn decode_chapter_parse_request(bytes: &[u8]) -> Option<Vec<ChapterParseItem
 }
 
 pub fn encode_chapter_parse_response(values: &[f64]) -> Vec<u8> {
-    let mut writer = Writer::new();
+    let mut writer = Writer::with_capacity(4 + values.len() * 8);
     writer.u32(values.len() as u32);
     for value in values {
         writer.f64(*value);
@@ -215,6 +288,17 @@ pub fn decode_string_list(bytes: &[u8]) -> Option<Vec<String>> {
     }
 }
 
+pub fn decode_diff_request_borrowed(bytes: &[u8]) -> Option<(Vec<&str>, Vec<&str>)> {
+    let mut reader = Reader::new(bytes);
+    let existing = reader.str_list_borrowed()?;
+    let fetched = reader.str_list_borrowed()?;
+    if reader.is_exhausted() {
+        Some((existing, fetched))
+    } else {
+        None
+    }
+}
+
 pub fn decode_diff_request(bytes: &[u8]) -> Option<(Vec<String>, Vec<String>)> {
     let mut reader = Reader::new(bytes);
     let existing = reader.string_list()?;
@@ -227,9 +311,28 @@ pub fn decode_diff_request(bytes: &[u8]) -> Option<(Vec<String>, Vec<String>)> {
 }
 
 pub fn encode_diff_response(new_urls: &[String], removed_urls: &[String]) -> Vec<u8> {
-    let mut writer = Writer::new();
+    let cap = 8
+        + new_urls.iter().map(|s| 4 + s.len()).sum::<usize>()
+        + removed_urls.iter().map(|s| 4 + s.len()).sum::<usize>();
+    let mut writer = Writer::with_capacity(cap);
     writer.string_list(new_urls);
     writer.string_list(removed_urls);
+    writer.into_vec()
+}
+
+pub fn encode_diff_response_borrowed(new_urls: &[&str], removed_urls: &[&str]) -> Vec<u8> {
+    let cap = 8
+        + new_urls.iter().map(|s| 4 + s.len()).sum::<usize>()
+        + removed_urls.iter().map(|s| 4 + s.len()).sum::<usize>();
+    let mut writer = Writer::with_capacity(cap);
+    writer.u32(new_urls.len() as u32);
+    for s in new_urls {
+        writer.string(s);
+    }
+    writer.u32(removed_urls.len() as u32);
+    for s in removed_urls {
+        writer.string(s);
+    }
     writer.into_vec()
 }
 

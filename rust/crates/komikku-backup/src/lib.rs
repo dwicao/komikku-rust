@@ -58,6 +58,17 @@ impl From<io::Error> for BackupError {
 pub type BackupResult<T> = Result<T, BackupError>;
 
 const BUFFER_SIZE: usize = 64 * 1024;
+const MAX_PROTO_FIELD_NUMBER: u64 = 536_870_911;
+
+fn unique_tmp_path(dst: &Path) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut tmp_os = dst.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{pid}.{seq}"));
+    std::path::PathBuf::from(tmp_os)
+}
 
 /// Streams gzip decompression from `source` to `sink`, returning the
 /// decompressed byte count. A corrupt/truncated gzip stream surfaces as an
@@ -67,7 +78,8 @@ pub fn gunzip_to<S: Read, W: Write>(
     sink: &mut W,
     token: &komikku_core::CancellationToken,
 ) -> BackupResult<u64> {
-    let mut decoder = flate2::read::GzDecoder::new(source);
+    let buffered = io::BufReader::with_capacity(BUFFER_SIZE, source);
+    let mut decoder = flate2::read::GzDecoder::new(buffered);
     let mut buffer = vec![0u8; BUFFER_SIZE];
     let mut total = 0u64;
     loop {
@@ -91,9 +103,7 @@ pub fn gzip_file(
     dst: &Path,
     token: &komikku_core::CancellationToken,
 ) -> BackupResult<u64> {
-    let mut tmp_os = dst.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
-    let tmp_path = std::path::PathBuf::from(tmp_os);
+    let tmp_path = unique_tmp_path(dst);
     let result = (|| -> BackupResult<u64> {
         let input = std::fs::File::open(src)?;
         let output = std::fs::File::create(&tmp_path)?;
@@ -161,7 +171,7 @@ impl Default for WireWalker {
 }
 
 fn feed_varint(value: &mut u64, shift: &mut u32, byte: u8) -> Result<bool, String> {
-    if *shift >= 64 {
+    if *shift >= 64 || (*shift == 63 && (byte & !0x01) != 0) {
         return Err("varint too long".to_string());
     }
     *value |= ((byte & 0x7F) as u64) << *shift;
@@ -181,6 +191,29 @@ impl WireWalker {
         self.fields
     }
 
+    #[inline]
+    fn apply_tag(&mut self, tag: u64) -> Result<(), String> {
+        let wire = (tag & 0x7) as usize;
+        let field = tag >> 3;
+        if field == 0 {
+            return Err("tag with field number 0".to_string());
+        }
+        if field > MAX_PROTO_FIELD_NUMBER {
+            return Err("tag field number out of range".to_string());
+        }
+        self.fields += 1;
+        self.state = match wire {
+            0 => WalkerState::VarintValue { value: 0, shift: 0 },
+            1 => WalkerState::Skip { remaining: 8 },
+            5 => WalkerState::Skip { remaining: 4 },
+            2 => WalkerState::Length { value: 0, shift: 0 },
+            other => {
+                return Err(format!("unsupported wire type {other}"));
+            }
+        };
+        Ok(())
+    }
+
     pub fn feed(&mut self, mut bytes: &[u8]) -> Result<(), String> {
         while !bytes.is_empty() {
             match &mut self.state {
@@ -193,38 +226,34 @@ impl WireWalker {
                     }
                 }
                 WalkerState::Tag { value, shift } => {
-                    let (byte, rest) = bytes.split_first().expect("non-empty");
-                    bytes = rest;
-                    if feed_varint(value, shift, *byte)? {
+                    let byte = bytes[0];
+                    bytes = &bytes[1..];
+                    if *shift == 0 && (byte & 0x80) == 0 {
+                        self.apply_tag(byte as u64)?;
+                    } else if feed_varint(value, shift, byte)? {
                         let tag = *value;
-                        let wire = (tag & 0x7) as usize;
-                        let field = tag >> 3;
-                        if field == 0 {
-                            return Err("tag with field number 0".to_string());
-                        }
-                        self.fields += 1;
-                        self.state = match wire {
-                            0 => WalkerState::VarintValue { value: 0, shift: 0 },
-                            1 => WalkerState::Skip { remaining: 8 },
-                            5 => WalkerState::Skip { remaining: 4 },
-                            2 => WalkerState::Length { value: 0, shift: 0 },
-                            other => {
-                                return Err(format!("unsupported wire type {other}"));
-                            }
-                        };
+                        self.apply_tag(tag)?;
                     }
                 }
                 WalkerState::VarintValue { value, shift } => {
-                    let (byte, rest) = bytes.split_first().expect("non-empty");
-                    bytes = rest;
-                    if feed_varint(value, shift, *byte)? {
+                    let byte = bytes[0];
+                    bytes = &bytes[1..];
+                    if *shift == 0 && (byte & 0x80) == 0 {
+                        self.state = WalkerState::Tag { value: 0, shift: 0 };
+                    } else if feed_varint(value, shift, byte)? {
                         self.state = WalkerState::Tag { value: 0, shift: 0 };
                     }
                 }
                 WalkerState::Length { value, shift } => {
-                    let (byte, rest) = bytes.split_first().expect("non-empty");
-                    bytes = rest;
-                    if feed_varint(value, shift, *byte)? {
+                    let byte = bytes[0];
+                    bytes = &bytes[1..];
+                    let done = if *shift == 0 && (byte & 0x80) == 0 {
+                        *value = byte as u64;
+                        true
+                    } else {
+                        feed_varint(value, shift, byte)?
+                    };
+                    if done {
                         let length = *value;
                         self.state = if length == 0 {
                             WalkerState::Tag { value: 0, shift: 0 }
@@ -285,6 +314,9 @@ pub fn validate_backup_fd(
     fd: std::os::unix::io::RawFd,
     token: &komikku_core::CancellationToken,
 ) -> BackupResult<ValidationReport> {
+    if fd < 0 {
+        return Err(BackupError::InvalidBackup(format!("invalid fd: {fd}")));
+    }
     use std::os::unix::io::FromRawFd;
     // SAFETY: caller guarantees exclusive ownership of `fd` (obtained
     // via ParcelFileDescriptor.detachFd on a descriptor opened solely
@@ -298,7 +330,8 @@ pub fn validate_from_reader<R: std::io::Read>(
     reader: R,
     token: &komikku_core::CancellationToken,
 ) -> BackupResult<ValidationReport> {
-    let mut decoder = flate2::read::GzDecoder::new(reader);
+    let buffered = io::BufReader::with_capacity(BUFFER_SIZE, reader);
+    let mut decoder = flate2::read::GzDecoder::new(buffered);
     let mut walker = WireWalker::new();
     let mut report = ValidationReport::default();
     let mut buffer = vec![0u8; BUFFER_SIZE];
@@ -399,6 +432,18 @@ mod tests {
         let mut split_varint = WireWalker::new();
         split_varint.feed(&[0x08, 0x96]).expect("feed partial varint");
         assert!(split_varint.finish().is_err());
+
+        // Overflowing 64-bit varint (10th byte with bit 1 set) must fail.
+        let mut overflow = WireWalker::new();
+        assert!(overflow
+            .feed(&[0x08, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02])
+            .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_backup_fd_rejects_negative_fd() {
+        assert!(validate_backup_fd(-1, &token()).is_err());
     }
 
     #[test]

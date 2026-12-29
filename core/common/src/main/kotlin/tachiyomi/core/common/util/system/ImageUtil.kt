@@ -387,18 +387,22 @@ object ImageUtil {
         // sample size instead of full resolution (a 4000px page into a
         // ~512px bitmap): the sampled fractions scale with the bitmap.
         // At sample size 1 (small pages) behavior is identical to before.
-        val decoder = ImageDecoder.newInstance(imageSource.inputStream())
-        val sourceWidth = decoder?.width ?: 0
-        val sourceHeight = decoder?.height ?: 0
+        val decoder = ImageDecoder.newInstance(imageSource.inputStream()) ?: return Color.WHITE.toDrawable()
+        val sourceWidth = decoder.width
+        val sourceHeight = decoder.height
         val sampleSize = maxOf(1, maxOf(sourceWidth, sourceHeight) / 512)
-        val image = decoder?.decode(sampleSize = sampleSize)
-        decoder?.recycle()
+        val image = try {
+            decoder.decode(sampleSize = sampleSize)
+        } finally {
+            decoder.recycle()
+        }
         // KMK <--
 
         val whiteColor = Color.WHITE
         if (image == null) return whiteColor.toDrawable()
         // KMK -->
         if (sourceWidth < 50 || sourceHeight < 50) {
+            image.recycle()
             // KMK <--
             return whiteColor.toDrawable()
         }

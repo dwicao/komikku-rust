@@ -41,6 +41,7 @@ object RustLibraryIndex {
      * Returns the matching manga ids, or null when Rust is unavailable,
      * the sync failed, or the index was never populated.
      */
+    @Synchronized
     fun search(items: List<LibraryItem>, query: String): Set<Long>? {
         if (!RustDownloader.isAvailable || items.isEmpty()) return null
         if (!exclusionsSupported(query)) return null

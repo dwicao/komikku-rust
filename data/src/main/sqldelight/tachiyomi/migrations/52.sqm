@@ -1,0 +1,45 @@
+-- KMK -->
+-- Migration 52: drop leftover redundant indexes covered by composite
+-- indexes from migration 51, add WHEN guards on last_modified_at
+-- triggers to avoid redundant trigger-on-trigger writes, and fix
+-- NULL-safe description comparison in update_manga_version.
+-- <-- KMK
+
+DROP INDEX IF EXISTS idx_mangas_source;
+DROP INDEX IF EXISTS idx_mangas_categories_manga_id;
+
+DROP TRIGGER IF EXISTS update_last_modified_at_mangas;
+CREATE TRIGGER update_last_modified_at_mangas
+AFTER UPDATE ON mangas
+FOR EACH ROW
+WHEN old.last_modified_at = new.last_modified_at
+    AND old.version = new.version
+    AND old.favorite_modified_at IS new.favorite_modified_at
+BEGIN
+  UPDATE mangas
+  SET last_modified_at = strftime('%s', 'now')
+  WHERE _id = new._id;
+END;
+
+DROP TRIGGER IF EXISTS update_manga_version;
+CREATE TRIGGER update_manga_version AFTER UPDATE ON mangas
+BEGIN
+    UPDATE mangas SET version = version + 1
+    WHERE _id = new._id AND new.is_syncing = 0 AND (
+        new.url != old.url OR
+        new.description IS NOT old.description OR
+        new.favorite != old.favorite
+    );
+END;
+
+DROP TRIGGER IF EXISTS update_last_modified_at_chapters;
+CREATE TRIGGER update_last_modified_at_chapters
+AFTER UPDATE ON chapters
+FOR EACH ROW
+WHEN old.last_modified_at = new.last_modified_at
+    AND old.version = new.version
+BEGIN
+  UPDATE chapters
+  SET last_modified_at = strftime('%s', 'now')
+  WHERE _id = new._id;
+END;
